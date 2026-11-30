@@ -1,0 +1,884 @@
+"""Document parser: PDF via local llama.cpp VLM server + PyMuPDF images, EPUB via ebooklib.
+
+Includes SHA-256 parsed-book caching in ~/.cache/minreader/books/{sha256}.json
+(without duplicating source files) and chapter grouping for both EPUB and PDF.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import hashlib
+import html
+import json
+import mimetypes
+import os
+import posixpath
+import re
+import tempfile
+import threading
+from pathlib import Path
+
+import ebooklib
+import httpx
+import markdown2
+import pymupdf
+from bs4 import BeautifulSoup, NavigableString
+from ebooklib import epub
+
+from models import CACHE_ROOT, Book, Chapter, ContentBlock, MediaItem, Sentence, Word
+
+DEFAULT_VLM_URL = os.environ.get("MINREADER_VLM_URL", "http://localhost:9000")
+DEFAULT_VLM_MODEL = os.environ.get("MINREADER_VLM_MODEL", "")
+DEFAULT_VLM_API_KEY = os.environ.get("MINREADER_VLM_API_KEY", "")
+DEFAULT_LANGUAGE = "Original"
+CACHE_BOOKS_DIR = Path(
+    os.environ.get("MINREADER_CACHE_DIR", str(CACHE_ROOT / "books"))
+)
+
+_page_locks: dict[tuple[str, int], asyncio.Lock] = {}
+_cache_write_lock = threading.Lock()
+_http_client: httpx.AsyncClient | None = None
+
+
+def _get_http_client() -> httpx.AsyncClient:
+    """Return a shared httpx.AsyncClient so TCP/TLS connections are reused across parallel pages."""
+    global _http_client
+    if _http_client is None or _http_client.is_closed:
+        _http_client = httpx.AsyncClient(
+            timeout=300.0,
+            limits=httpx.Limits(max_connections=16, max_keepalive_connections=8),
+        )
+    return _http_client
+
+
+def _get_page_lock(book_id: str, page_idx: int) -> asyncio.Lock:
+    key = (book_id, page_idx)
+    lock = _page_locks.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _page_locks[key] = lock
+    return lock
+
+
+def _lang_slug(target_language: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "_", (target_language or DEFAULT_LANGUAGE).strip().lower()).strip("_")
+    return slug or "original"
+
+
+def book_cache_dir(sha256_hex: str) -> Path:
+    return CACHE_BOOKS_DIR / sha256_hex
+
+
+def book_media_dir(sha256_hex: str) -> Path:
+    return book_cache_dir(sha256_hex) / "media"
+
+
+def book_cache_path(sha256_hex: str, target_language: str = DEFAULT_LANGUAGE) -> Path:
+    return book_cache_dir(sha256_hex) / f"{_lang_slug(target_language)}.json"
+
+
+def load_cached_book(sha256_hex: str, target_language: str = DEFAULT_LANGUAGE) -> Book | None:
+    """Load a previously parsed Book from ~/.cache/minreader/books/{sha256}/{lang}.json if present."""
+    path = book_cache_path(sha256_hex, target_language=target_language)
+    if not path.exists():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return Book.from_dict(data, media_dir=book_media_dir(sha256_hex))
+    except Exception:
+        return None
+
+
+def save_cached_book(book: Book, target_language: str = DEFAULT_LANGUAGE) -> Path:
+    """Persist a parsed Book to ~/.cache/minreader/books/{sha256}/{lang}.json (thread-safe atomic write)."""
+    with _cache_write_lock:
+        dest = book_cache_path(book.book_id, target_language=target_language)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dest.with_suffix(".json.tmp")
+        payload = book.to_dict(media_dir=book_media_dir(book.book_id))
+        tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(dest)
+        return dest
+
+
+# Common abbreviations that should not trigger a sentence break.
+_ABBREVIATIONS = frozenset({
+    "mr.", "mrs.", "ms.", "dr.", "prof.", "sr.", "jr.", "st.", "vs.",
+    "etc.", "e.g.", "i.e.", "fig.", "no.", "vol.", "pp.", "ch.",
+    "jan.", "feb.", "mar.", "apr.", "jun.", "jul.", "aug.", "sep.",
+    "sept.", "oct.", "nov.", "dec.", "u.s.", "u.k.", "a.m.", "p.m.",
+})
+
+_SENTENCE_END_RE = re.compile(r'([.!?]["\')\]]*)\s+(?=[A-Z0-9"\'(\[“‘])')
+_WHITESPACE_RE = re.compile(r"\s+")
+_FIGURE_MARKER_RE = re.compile(r"\[\[\s*FIGURE\s*\]\]", re.IGNORECASE)
+_WORD_TOKEN_RE = re.compile(r"\S+")
+_BLOCK_TAGS = frozenset({"h1", "h2", "h3", "h4", "h5", "h6", "p", "li", "blockquote", "td", "th"})
+
+
+def _normalize_whitespace(text: str) -> str:
+    return _WHITESPACE_RE.sub(" ", text).strip()
+
+
+def _split_into_sentences(paragraph: str, max_words: int = 55) -> list[str]:
+    """Split a paragraph into clean, natural sentences."""
+    text = _normalize_whitespace(paragraph)
+    if not text:
+        return []
+
+    raw_parts: list[str] = []
+    start = 0
+    for match in _SENTENCE_END_RE.finditer(text):
+        end = match.end(1)
+        candidate = text[start:end].strip()
+        last_token = candidate.split()[-1].lower().strip("\"'()[]“”‘’")
+        if last_token in _ABBREVIATIONS:
+            continue
+        raw_parts.append(candidate)
+        start = match.end()
+
+    tail = text[start:].strip()
+    if tail:
+        raw_parts.append(tail)
+
+    sentences: list[str] = []
+    for part in raw_parts:
+        words = part.split()
+        if len(words) <= max_words:
+            sentences.append(part)
+            continue
+
+        sub_parts = re.split(r"(?<=[;:—])\s+", part)
+        for sub in sub_parts:
+            sub_words = sub.split()
+            if len(sub_words) <= max_words:
+                if sub.strip():
+                    sentences.append(sub.strip())
+            else:
+                idx = 0
+                while idx < len(sub_words):
+                    chunk = sub_words[idx : idx + max_words]
+                    if idx + max_words < len(sub_words):
+                        split_at = len(chunk)
+                        for back in range(len(chunk) - 1, max(10, len(chunk) - 16), -1):
+                            if chunk[back].endswith(","):
+                                split_at = back + 1
+                                break
+                        chunk = chunk[:split_at]
+                    sentences.append(" ".join(chunk))
+                    idx += len(chunk)
+
+    return [s for s in sentences if s and any(ch.isalnum() for ch in s)]
+
+
+def _build_chapter_from_items(
+    chapter_id: int,
+    title: str,
+    items: list[tuple[str, str]],
+) -> Chapter:
+    """Build a Chapter from ordered (kind, payload) items."""
+    sentences: list[Sentence] = []
+    blocks: list[ContentBlock] = []
+    word_id = 0
+    sentence_id = 0
+    para_idx = 0
+
+    for kind, payload in items:
+        if kind == "image":
+            blocks.append(ContentBlock(kind="image", media_id=payload))
+            continue
+
+        if kind == "code":
+            code_lines = [ln for ln in payload.splitlines() if ln.strip()]
+            if not code_lines:
+                continue
+            for line in code_lines:
+                tokens = line.split()
+                if not tokens:
+                    continue
+                words = [
+                    Word(word_id=word_id + i, sentence_id=sentence_id, text=tok)
+                    for i, tok in enumerate(tokens)
+                ]
+                word_id += len(words)
+                sentences.append(
+                    Sentence(
+                        sentence_id=sentence_id,
+                        chapter_id=chapter_id,
+                        text=line,
+                        words=words,
+                        paragraph_index=para_idx,
+                    )
+                )
+                sentence_id += 1
+            blocks.append(ContentBlock(kind="code", paragraph_index=para_idx))
+            para_idx += 1
+            continue
+
+        sent_texts = _split_into_sentences(payload)
+        if not sent_texts:
+            continue
+
+        for sent_text in sent_texts:
+            tokens = sent_text.split()
+            if not tokens:
+                continue
+            words = [
+                Word(word_id=word_id + i, sentence_id=sentence_id, text=tok)
+                for i, tok in enumerate(tokens)
+            ]
+            word_id += len(words)
+            sentences.append(
+                Sentence(
+                    sentence_id=sentence_id,
+                    chapter_id=chapter_id,
+                    text=" ".join(tokens),
+                    words=words,
+                    paragraph_index=para_idx,
+                )
+            )
+            sentence_id += 1
+
+        blocks.append(ContentBlock(kind=kind, paragraph_index=para_idx))
+        para_idx += 1
+
+    return Chapter(
+        chapter_id=chapter_id,
+        title=title,
+        sentences=sentences,
+        blocks=blocks,
+        is_parsed=True,
+    )
+
+
+def _build_chapter_from_markdown(
+    chapter_id: int,
+    title: str,
+    md_text: str,
+    img_items: list[tuple[str, str]],
+) -> Chapter:
+    """Convert VLM Markdown to HTML via markdown2, inject figures, and wrap words for 60fps TTS highlighting."""
+    cleaned_md = (md_text or "").strip()
+    outer_fence = re.match(
+        r"^```(?:markdown|md)?\s*\n(.*?)\n```\s*$",
+        cleaned_md,
+        re.DOTALL | re.IGNORECASE,
+    )
+    if outer_fence:
+        cleaned_md = outer_fence.group(1).strip()
+
+    # Ensure fenced code blocks have blank lines around them (markdown2 requires a blank line before ```),
+    # and prevent un-fenced Python REPL prompts ('>>>') from being parsed as triple-nested blockquotes.
+    fixed_lines: list[str] = []
+    in_fence = False
+    for ln in cleaned_md.splitlines():
+        if ln.strip().startswith("```"):
+            if not in_fence:
+                if fixed_lines and fixed_lines[-1].strip() != "":
+                    fixed_lines.append("")
+                fixed_lines.append(ln)
+                in_fence = True
+            else:
+                fixed_lines.append(ln)
+                fixed_lines.append("")
+                in_fence = False
+        elif not in_fence and ln.lstrip().startswith(">>>"):
+            fixed_lines.append("\\" + ln.lstrip())
+        else:
+            fixed_lines.append(ln)
+    cleaned_md = "\n".join(fixed_lines)
+
+    img_iter = iter(img_items)
+
+    def _replace_figure(_match: re.Match) -> str:
+        nxt = next(img_iter, None)
+        if nxt is None:
+            return ""
+        _kind, media_id = nxt
+        return (
+            f'\n\n<figure class="reader-figure">'
+            f'<img src="/api/media/{html.escape(media_id)}" alt="Document figure" loading="lazy" />'
+            f"</figure>\n\n"
+        )
+
+    md_with_figs = _FIGURE_MARKER_RE.sub(_replace_figure, cleaned_md)
+    # Append any extracted images that weren't placed by a [[FIGURE]] marker.
+    leftovers = "".join(
+        f'\n\n<figure class="reader-figure">'
+        f'<img src="/api/media/{html.escape(mid)}" alt="Document figure" loading="lazy" />'
+        f"</figure>\n"
+        for _k, mid in img_iter
+    )
+
+    raw_html = markdown2.markdown(
+        md_with_figs + leftovers,
+        extras=["fenced-code-blocks", "tables"],
+    )
+    soup = BeautifulSoup(raw_html, "html.parser")
+
+    sentences: list[Sentence] = []
+    word_id = 0
+    sentence_id = 0
+    para_idx = 0
+
+    for tag in soup.find_all(_BLOCK_TAGS):
+        # Skip outer containers (e.g. <blockquote> or <li>) that wrap inner block tags (<p>, <ul>, etc.).
+        if tag.find(_BLOCK_TAGS) or tag.find_parent("pre"):
+            continue
+        # Skip standalone code-only paragraphs (e.g. <p><code>...</code></p>).
+        if tag.name == "p":
+            non_ws = [
+                c for c in tag.children
+                if not (isinstance(c, NavigableString) and not str(c).strip())
+            ]
+            if len(non_ws) == 1 and getattr(non_ws[0], "name", None) == "code":
+                continue
+
+        # Extract text excluding any nested <pre> code blocks (e.g. inside <li> or <blockquote>).
+        text_parts = [
+            str(node)
+            for node in tag.descendants
+            if isinstance(node, NavigableString) and not node.find_parent("pre")
+        ]
+        raw_text = _normalize_whitespace(" ".join(text_parts))
+        if not raw_text or not any(ch.isalnum() for ch in raw_text):
+            continue
+
+        sent_texts = _split_into_sentences(raw_text)
+        if not sent_texts:
+            continue
+
+        # Build Sentence & Word objects for this block and keep a queue of (word_id, sentence_id) pairs.
+        token_queue: list[tuple[int, int]] = []
+        for s_text in sent_texts:
+            tokens = s_text.split()
+            if not tokens:
+                continue
+            words = [
+                Word(word_id=word_id + i, sentence_id=sentence_id, text=tok)
+                for i, tok in enumerate(tokens)
+            ]
+            for w in words:
+                token_queue.append((w.word_id, sentence_id))
+            word_id += len(words)
+            sentences.append(
+                Sentence(
+                    sentence_id=sentence_id,
+                    chapter_id=chapter_id,
+                    text=" ".join(tokens),
+                    words=words,
+                    paragraph_index=para_idx,
+                )
+            )
+            sentence_id += 1
+        para_idx += 1
+
+        # Wrap every non-whitespace token inside this block's text nodes in a clickable span,
+        # preserving all inline Markdown formatting (<strong>, <em>, <code>, <a>, etc.).
+        q_idx = 0
+        for text_node in list(tag.descendants):
+            if not isinstance(text_node, NavigableString) or text_node.find_parent("pre"):
+                continue
+            src = str(text_node)
+            if not src.strip():
+                continue
+            parts: list[NavigableString | object] = []
+            last = 0
+            for m in _WORD_TOKEN_RE.finditer(src):
+                if m.start() > last:
+                    parts.append(NavigableString(src[last : m.start()]))
+                tok = m.group(0)
+                if q_idx < len(token_queue):
+                    wid, sid = token_queue[q_idx]
+                    q_idx += 1
+                    span = soup.new_tag(
+                        "span",
+                        id=f"word-{chapter_id}-{wid}",
+                        attrs={
+                            "data-chapter": str(chapter_id),
+                            "data-sentence": str(sid),
+                            "class": "reader-word",
+                        },
+                    )
+                    span.string = tok
+                    parts.append(span)
+                else:
+                    parts.append(NavigableString(tok))
+                last = m.end()
+            if last < len(src):
+                parts.append(NavigableString(src[last:]))
+            text_node.replace_with(*parts)
+
+    rendered = f'<h1 class="reader-chapter-title">{html.escape(title)}</h1>\n{soup}'
+    return Chapter(
+        chapter_id=chapter_id,
+        title=title,
+        sentences=sentences,
+        is_parsed=True,
+        rendered_html=rendered,
+    )
+
+
+def _chat_completions_url(base_url: str) -> str:
+    """Resolve any OpenAI-compatible base URL (llama.cpp, Gemini, OpenRouter, Groq, etc.) to /chat/completions."""
+    url = base_url.strip().rstrip("/")
+    if url.endswith("/chat/completions"):
+        return url
+    if url.endswith("/v1") or url.endswith("/openai"):
+        return f"{url}/chat/completions"
+    return f"{url}/v1/chat/completions"
+
+
+async def _vlm_parse_page_async(
+    page_png: bytes,
+    vlm_url: str = DEFAULT_VLM_URL,
+    target_language: str = DEFAULT_LANGUAGE,
+    num_images: int = 0,
+    vlm_model: str = DEFAULT_VLM_MODEL,
+    vlm_api_key: str = DEFAULT_VLM_API_KEY,
+) -> str:
+    """Send a rendered PDF page image to any OpenAI-compatible vision endpoint and return Markdown."""
+    translate_clause = (
+        f"Translate prose naturally into {target_language} (keep code blocks verbatim)."
+        if target_language and target_language.lower() != "original"
+        else "Keep the text in its original language."
+    )
+    figure_clause = (
+        f"- This page has {num_images} embedded image(s)/screenshot(s). Output a standalone line [[FIGURE]] at the exact spot where each image appears (even at the very top of the page), followed by its italicized caption if present. Do not transcribe text inside screenshots.\n"
+        if num_images > 0
+        else ""
+    )
+    prompt = (
+        "Convert this document page into clean, faithful Markdown in top-to-bottom reading order.\n"
+        f"{figure_clause}"
+        "- Merge wrapped prose lines and de-hyphenate split words into smooth sentences.\n"
+        "- Use Markdown headings (`#` for chapter titles, `##` for major sections, `###` for subsections) for every heading—never leave headings as plain paragraphs.\n"
+        "- Preserve **bold**, *italic*, inline `code` (for commands, filenames, keys, and identifiers), lists, tables, and `>` blockquotes for NOTE/TIP/WARNING callout boxes.\n"
+        "- Always wrap code snippets and terminal sessions (including `>>>` Python prompts and `C:\\>` commands) in fenced ``` code blocks.\n"
+        "- Omit running page headers, footers, and standalone page numbers.\n"
+        f"- {translate_clause}\n"
+        "- If the page is blank, output an empty string.\n"
+        "- Output ONLY the raw Markdown—no commentary, and do NOT wrap the whole page in a ```markdown fence."
+    )
+
+    b64_img = base64.b64encode(page_png).decode("ascii")
+    endpoint = _chat_completions_url(vlm_url)
+    payload: dict = {
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": prompt},
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": f"data:image/png;base64,{b64_img}"},
+                    },
+                ],
+            }
+        ],
+        "temperature": 0.1,
+        "max_tokens": 16384,
+    }
+    if vlm_model and vlm_model.strip():
+        payload["model"] = vlm_model.strip()
+
+    headers: dict[str, str] = {}
+    if vlm_api_key and vlm_api_key.strip():
+        headers["Authorization"] = f"Bearer {vlm_api_key.strip()}"
+
+    try:
+        resp = await _get_http_client().post(endpoint, json=payload, headers=headers)
+        resp.raise_for_status()
+        data = resp.json()
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        raise RuntimeError(
+            f"Vision API request failed at {endpoint}: {exc}"
+        ) from exc
+
+    return str((data.get("choices") or [{}])[0].get("message", {}).get("content", "") or "")
+
+
+def _build_pdf_chapter_groups(doc: pymupdf.Document, section_size: int = 10) -> list[Chapter]:
+    """Create per-page PDF entries tagged with their parent Chapter (from TOC) or 10-page Section."""
+    num_pages = len(doc)
+    if num_pages == 0:
+        return []
+
+    toc = doc.get_toc(simple=True) or []
+    level1 = [(title.strip(), page - 1) for lvl, title, page in toc if lvl == 1 and 1 <= page <= num_pages]
+    entries = level1
+    if len(entries) < 2:
+        entries = [(title.strip(), page - 1) for lvl, title, page in toc if lvl <= 2 and 1 <= page <= num_pages]
+
+    deduped: list[tuple[str, int]] = []
+    seen_starts: set[int] = set()
+    for title, start_p in sorted(entries, key=lambda x: x[1]):
+        if start_p not in seen_starts and title:
+            seen_starts.add(start_p)
+            deduped.append((title, start_p))
+
+    page_groups: list[str] = [""] * num_pages
+    if len(deduped) >= 2:
+        if deduped[0][1] > 0:
+            for p in range(0, deduped[0][1]):
+                page_groups[p] = "Front Matter"
+        for idx, (title, start_p) in enumerate(deduped):
+            end_p = deduped[idx + 1][1] if idx + 1 < len(deduped) else num_pages
+            for p in range(start_p, end_p):
+                page_groups[p] = title
+    else:
+        for sec_idx, start_p in enumerate(range(0, num_pages, section_size), start=1):
+            end_p = min(start_p + section_size, num_pages)
+            label = (
+                f"Section {sec_idx} (pp. {start_p + 1}–{end_p})"
+                if end_p > start_p + 1
+                else f"Section {sec_idx} (p. {start_p + 1})"
+            )
+            for p in range(start_p, end_p):
+                page_groups[p] = label
+
+    return [
+        Chapter(
+            chapter_id=p,
+            title=f"Page {p + 1}",
+            is_parsed=False,
+            group_title=page_groups[p],
+        )
+        for p in range(num_pages)
+    ]
+
+
+def open_pdf_lazy(data: bytes, filename: str, book_id: str | None = None) -> Book:
+    """Open a PDF with chapter grouping; chapters are parsed on demand via llama.cpp."""
+    doc = pymupdf.open(stream=data, filetype="pdf")
+    try:
+        stem = Path(filename).stem
+        title = ((doc.metadata or {}).get("title") or stem).strip() or stem
+        if not book_id:
+            book_id = hashlib.sha256(data).hexdigest()
+        chapters = _build_pdf_chapter_groups(doc)
+        return Book(
+            book_id=book_id,
+            title=title,
+            source_format="pdf",
+            chapters=chapters,
+            pdf_bytes=data,
+        )
+    finally:
+        doc.close()
+
+
+def _extract_page_images(
+    doc: pymupdf.Document,
+    page: pymupdf.Page,
+    book: Book,
+    page_idx: int,
+) -> list[tuple[str, str]]:
+    """Extract browser-compatible RGB PNG images from a PDF page, ordered top-to-bottom."""
+    positioned: list[tuple[float, float, str]] = []
+    seen_xrefs: set[int] = set()
+    pic_counter = 0
+    for img_info in page.get_images(full=True):
+        xref = img_info[0]
+        smask = img_info[1] if len(img_info) > 1 else 0
+        if xref in seen_xrefs:
+            continue
+        seen_xrefs.add(xref)
+        try:
+            pix = pymupdf.Pixmap(doc, xref)
+            if smask > 0:
+                mask_pix = pymupdf.Pixmap(doc, smask)
+                pix = pymupdf.Pixmap(pix, mask_pix)
+            if pix.width < 32 or pix.height < 32:
+                continue
+            if pix.n - pix.alpha >= 4:
+                pix = pymupdf.Pixmap(pymupdf.csRGB, pix)
+            png_bytes = pix.tobytes("png")
+        except Exception:
+            continue
+        rects = page.get_image_rects(xref)
+        y0 = rects[0].y0 if rects else float(pic_counter)
+        x0 = rects[0].x0 if rects else 0.0
+        media_id = f"{book.book_id[:12]}-p{page_idx + 1}-img{pic_counter}"
+        pic_counter += 1
+        with _cache_write_lock:
+            book.media[media_id] = MediaItem(
+                media_id=media_id,
+                mime_type="image/png",
+                data=png_bytes,
+                alt=f"Page {page_idx + 1} figure {pic_counter}",
+            )
+        positioned.append((y0, x0, media_id))
+    positioned.sort(key=lambda t: (t[0], t[1]))
+    return [("image", mid) for _y0, _x0, mid in positioned]
+
+
+def _render_and_extract_page(book: Book, page_idx: int) -> tuple[bytes | None, list[tuple[str, str]]]:
+    """Render a PDF page to 150 DPI PNG and extract its embedded images (runs in worker thread).
+
+    Returns (None, []) for completely blank PDF pages so we skip the VLM call entirely.
+    """
+    if not book.pdf_bytes:
+        raise RuntimeError("PDF data is missing for on-demand parsing")
+    doc = pymupdf.open(stream=book.pdf_bytes, filetype="pdf")
+    try:
+        page = doc[page_idx]
+        img_items = _extract_page_images(doc, page, book, page_idx)
+        if not img_items and not page.get_text("text").strip() and not page.get_drawings():
+            return None, []
+        page_png = page.get_pixmap(dpi=150).tobytes("png")
+        return page_png, img_items
+    finally:
+        doc.close()
+
+
+async def parse_pdf_page_async(
+    book: Book,
+    page_idx: int,
+    vlm_url: str = DEFAULT_VLM_URL,
+    target_language: str = DEFAULT_LANGUAGE,
+    vlm_model: str = DEFAULT_VLM_MODEL,
+    vlm_api_key: str = DEFAULT_VLM_API_KEY,
+) -> Chapter:
+    """Parse a single PDF page asynchronously via httpx.AsyncClient and update the SHA-256 cache."""
+    if not (0 <= page_idx < len(book.chapters)):
+        raise IndexError(f"Page index {page_idx} out of range")
+
+    async with _get_page_lock(book.book_id, page_idx):
+        existing = book.chapters[page_idx]
+        if existing.is_parsed:
+            return existing
+
+        page_png, img_items = await asyncio.to_thread(_render_and_extract_page, book, page_idx)
+        if page_png is None:
+            md_text = ""
+        else:
+            md_text = await _vlm_parse_page_async(
+                page_png,
+                vlm_url=vlm_url,
+                target_language=target_language,
+                num_images=len(img_items),
+                vlm_model=vlm_model,
+                vlm_api_key=vlm_api_key,
+            )
+        chapter = _build_chapter_from_markdown(
+            page_idx,
+            existing.title,
+            md_text,
+            img_items,
+        )
+        chapter.group_title = existing.group_title
+        book.chapters[page_idx] = chapter
+        await asyncio.to_thread(save_cached_book, book, target_language)
+        return chapter
+
+
+def _extract_epub_items(
+    html_bytes: bytes,
+    item_href: str,
+    href_to_media_id: dict[str, str],
+) -> tuple[str | None, list[tuple[str, str]]]:
+    """Extract heading title and ordered (kind, payload) items including inline images."""
+    soup = BeautifulSoup(html_bytes, "html.parser")
+
+    for tag in soup(["script", "style", "nav", "noscript"]):
+        tag.decompose()
+
+    heading_title: str | None = None
+    for h_tag in ("h1", "h2", "h3"):
+        found = soup.find(h_tag)
+        if found:
+            text = _normalize_whitespace(found.get_text(" ", strip=True))
+            if text:
+                heading_title = text
+                break
+
+    base_dir = posixpath.dirname(item_href)
+
+    def _resolve_img(src: str | None) -> str | None:
+        if not src:
+            return None
+        clean_src = src.split("#")[0].split("?")[0]
+        joined = posixpath.normpath(posixpath.join(base_dir, clean_src)) if base_dir else posixpath.normpath(clean_src)
+        return (
+            href_to_media_id.get(joined)
+            or href_to_media_id.get(clean_src.lstrip("./"))
+            or href_to_media_id.get(os.path.basename(clean_src))
+        )
+
+    body = soup.body or soup
+    items: list[tuple[str, str]] = []
+    tags = body.find_all(["h1", "h2", "h3", "h4", "p", "blockquote", "li", "img", "image"])
+
+    if tags:
+        for tag in tags:
+            if tag.name in ("img", "image"):
+                src = tag.get("src") or tag.get("xlink:href") or tag.get("href")
+                mid = _resolve_img(src)
+                if mid:
+                    items.append(("image", mid))
+                continue
+
+            if tag.name in ("blockquote", "li") and tag.find("p"):
+                continue
+
+            text = _normalize_whitespace(tag.get_text(" ", strip=True))
+            if text:
+                kind = "heading" if tag.name in ("h1", "h2", "h3", "h4") else "paragraph"
+                items.append((kind, text))
+    else:
+        raw = body.get_text("\n", strip=True)
+        for line in raw.splitlines():
+            text = _normalize_whitespace(line)
+            if text:
+                items.append(("paragraph", text))
+
+    return heading_title, items
+
+
+def parse_epub(path: str | Path, book_id: str | None = None) -> Book:
+    """Parse an EPUB file into a normalized Book, preserving inline images."""
+    path = Path(path)
+    eb = epub.read_epub(str(path), options={"ignore_ncx": True})
+
+    dc_title = eb.get_metadata("DC", "title")
+    title = dc_title[0][0].strip() if dc_title and dc_title[0] else path.stem
+
+    if not book_id:
+        book_id = hashlib.sha256(path.read_bytes()).hexdigest()
+
+    media: dict[str, MediaItem] = {}
+    href_to_media_id: dict[str, str] = {}
+    for idx, img_item in enumerate(eb.get_items_of_type(ebooklib.ITEM_IMAGE)):
+        name = img_item.get_name()
+        mime, _ = mimetypes.guess_type(name)
+        mime = mime or "image/png"
+        media_id = f"{book_id[:12]}-epub-img{idx}"
+        media[media_id] = MediaItem(
+            media_id=media_id,
+            mime_type=mime,
+            data=img_item.get_content(),
+            alt=os.path.basename(name),
+        )
+        norm_name = posixpath.normpath(name)
+        href_to_media_id[norm_name] = media_id
+        href_to_media_id[os.path.basename(norm_name)] = media_id
+
+    toc_titles: dict[str, str] = {}
+
+    def _walk_toc(items: object) -> None:
+        if isinstance(items, (list, tuple)):
+            for item in items:
+                _walk_toc(item)
+        elif hasattr(items, "href") and hasattr(items, "title"):
+            href = str(items.href).split("#")[0]
+            if href and items.title:
+                toc_titles[href] = str(items.title).strip()
+
+    _walk_toc(eb.toc)
+
+    ordered_items: list[epub.EpubItem] = []
+    seen_ids: set[str] = set()
+    for item_id, _linear in eb.spine:
+        item = eb.get_item_with_id(item_id)
+        if item is not None and item.get_type() == ebooklib.ITEM_DOCUMENT:
+            ordered_items.append(item)
+            seen_ids.add(item_id)
+
+    for item in eb.get_items_of_type(ebooklib.ITEM_DOCUMENT):
+        if item.get_id() not in seen_ids:
+            ordered_items.append(item)
+
+    chapters: list[Chapter] = []
+    chapter_id = 0
+    for item in ordered_items:
+        item_name = item.get_name()
+        heading_title, content_items = _extract_epub_items(
+            item.get_content(), item_name, href_to_media_id
+        )
+        if not content_items:
+            continue
+
+        chap_title = (
+            toc_titles.get(item_name)
+            or toc_titles.get(os.path.basename(item_name))
+            or heading_title
+            or f"Chapter {chapter_id + 1}"
+        )
+        chapter = _build_chapter_from_items(chapter_id, chap_title, content_items)
+        if chapter.sentences or chapter.blocks:
+            chapters.append(chapter)
+            chapter_id += 1
+
+    return Book(
+        book_id=book_id,
+        title=title,
+        source_format="epub",
+        chapters=chapters,
+        media=media,
+    )
+
+
+def parse_book_bytes(
+    data: bytes,
+    filename: str,
+    target_language: str = DEFAULT_LANGUAGE,
+) -> tuple[Book, bool]:
+    """Load a .pdf or .epub from SHA-256 cache if available, otherwise parse it.
+
+    Returns (book, from_cache). Never duplicates the source book file on disk.
+    """
+    suffix = Path(filename).suffix.lower()
+    if suffix not in (".pdf", ".epub"):
+        raise ValueError(f"Unsupported file format: {suffix}. Please upload a .pdf or .epub file.")
+
+    sha256_hex = hashlib.sha256(data).hexdigest()
+    cache_lang = target_language if suffix == ".pdf" else "Original"
+    cached = load_cached_book(sha256_hex, target_language=cache_lang)
+    if cached is not None:
+        if suffix == ".pdf":
+            cached.pdf_bytes = data  # In-memory only, for any unparsed chapters
+        return cached, True
+
+    if suffix == ".pdf":
+        return open_pdf_lazy(data, filename, book_id=sha256_hex), False
+
+    with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
+        tmp.write(data)
+        tmp_path = Path(tmp.name)
+
+    try:
+        book = parse_epub(tmp_path, book_id=sha256_hex)
+        if book.title == tmp_path.stem:
+            book.title = Path(filename).stem
+        save_cached_book(book)
+        return book, False
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
+def create_demo_book() -> Book:
+    """Create a built-in sample book so users can test read-along immediately."""
+    ch1_paragraphs = [
+        "Welcome to minReader, a minimal, distraction-free PDF and EPUB read-along web application powered entirely by Python and Kokoro-ONNX.",
+        "Press Space or click Play below to start listening. As each sentence is spoken, every word highlights smoothly in real time.",
+        "You can click any word on this page to jump playback straight to that exact spot. Use the Left and Right arrow keys to step word by word, or hold Shift with the arrow keys to jump between sentences.",
+        "When you are ready to read your own book, open the sidebar on the left and drag and drop any PDF or EPUB file.",
+    ]
+    ch2_paragraphs = [
+        "Kokoro-ONNX synthesizes natural speech locally on your CPU without requiring PyTorch. Each sentence is generated on demand while the next sentence is pre-fetched in the background for seamless transitions.",
+        "Try switching between Light, Sepia, and Dark themes, or adjusting the typography and playback speed to match your reading comfort.",
+    ]
+    chapters = [
+        _build_chapter_from_items(0, "Getting Started", [("paragraph", p) for p in ch1_paragraphs]),
+        _build_chapter_from_items(1, "How It Works", [("paragraph", p) for p in ch2_paragraphs]),
+    ]
+    return Book(
+        book_id="demo-book",
+        title="Welcome to minReader",
+        source_format="epub",
+        chapters=chapters,
+    )

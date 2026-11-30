@@ -1,0 +1,169 @@
+"""Unit tests for Kokoro Reader core models, parser, caching, and TTS text rules."""
+
+from __future__ import annotations
+
+import pathlib
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import pymupdf
+from ebooklib import epub
+
+import parser as reader_parser
+from models import Book, Chapter, ContentBlock, MediaItem, Sentence, Word
+from tts import _SPACED_DASH_RE
+
+
+class TestCore(unittest.TestCase):
+    def test_book_serialization_roundtrip_excludes_pdf_bytes(self) -> None:
+        media = MediaItem(
+            media_id="abc-img0",
+            mime_type="image/png",
+            data=b"\x89PNG\r\n\x1a\nfake",
+            alt="Figure 1",
+        )
+        word = Word(word_id=0, sentence_id=0, text="Hello")
+        sent = Sentence(sentence_id=0, chapter_id=0, text="Hello", words=[word], paragraph_index=0)
+        ch = Chapter(
+            chapter_id=0,
+            title="Page 1",
+            sentences=[sent],
+            blocks=[
+                ContentBlock(kind="paragraph", paragraph_index=0),
+                ContentBlock(kind="image", media_id="abc-img0", alt="Figure 1"),
+            ],
+            is_parsed=True,
+            group_title="Chapter 1",
+        )
+        book = Book(
+            book_id="deadbeef",
+            title="Sample",
+            source_format="pdf",
+            chapters=[ch],
+            media={"abc-img0": media},
+            pdf_bytes=b"%PDF-1.7 raw bytes",
+        )
+
+        serialized = book.to_dict()
+        self.assertNotIn("pdf_bytes", serialized)
+
+        restored = Book.from_dict(serialized)
+        self.assertEqual(restored.book_id, "deadbeef")
+        self.assertIsNone(restored.pdf_bytes)
+        self.assertEqual(restored.chapters[0].group_title, "Chapter 1")
+        self.assertEqual(restored.media["abc-img0"].data, b"\x89PNG\r\n\x1a\nfake")
+
+    def test_pdf_toc_chapter_grouping(self) -> None:
+        doc = pymupdf.open()
+        for i in range(12):
+            page = doc.new_page()
+            page.insert_text((72, 72), f"Page {i + 1}")
+        doc.set_toc([
+            [1, "Chapter 1", 1],
+            [1, "Chapter 2", 5],
+            [1, "Chapter 3", 10],
+        ])
+        pdf_bytes = doc.tobytes()
+        doc.close()
+
+        book = reader_parser.open_pdf_lazy(pdf_bytes, "toc_book.pdf")
+        self.assertEqual(len(book.chapters), 12)
+        groups = [c.group_title for c in book.chapters]
+        self.assertEqual(groups[:4], ["Chapter 1"] * 4)
+        self.assertEqual(groups[4:9], ["Chapter 2"] * 5)
+        self.assertEqual(groups[9:], ["Chapter 3"] * 3)
+        self.assertTrue(all(not c.is_parsed for c in book.chapters))
+
+    def test_pdf_section_grouping_without_toc(self) -> None:
+        doc = pymupdf.open()
+        for i in range(23):
+            page = doc.new_page()
+            page.insert_text((72, 72), f"Page {i + 1}")
+        pdf_bytes = doc.tobytes()
+        doc.close()
+
+        book = reader_parser.open_pdf_lazy(pdf_bytes, "no_toc.pdf")
+        unique_groups = list(dict.fromkeys(c.group_title for c in book.chapters))
+        self.assertEqual(
+            unique_groups,
+            ["Section 1 (pp. 1–10)", "Section 2 (pp. 11–20)", "Section 3 (pp. 21–23)"],
+        )
+
+    def test_epub_sha256_cache_roundtrip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = pathlib.Path(tmpdir)
+            cache_dir = tmp_path / "cache"
+            ep_path = tmp_path / "sample.epub"
+
+            eb = epub.EpubBook()
+            eb.set_identifier("test-id")
+            eb.set_title("Cached EPUB")
+            eb.set_language("en")
+            c1 = epub.EpubHtml(title="Opening", file_name="c1.xhtml", lang="en")
+            c1.content = "<html><body><h1>Opening</h1><p>First sentence. Second sentence!</p></body></html>"
+            eb.add_item(c1)
+            eb.toc = (epub.Link("c1.xhtml", "Opening", "c1"),)
+            eb.add_item(epub.EpubNcx())
+            eb.add_item(epub.EpubNav())
+            eb.spine = ["nav", c1]
+            epub.write_epub(str(ep_path), eb)
+            ep_bytes = ep_path.read_bytes()
+
+            with patch.object(reader_parser, "CACHE_BOOKS_DIR", cache_dir):
+                book1, cached1 = reader_parser.parse_book_bytes(ep_bytes, "sample.epub")
+                self.assertFalse(cached1)
+                self.assertTrue((cache_dir / book1.book_id / "original.json").exists())
+
+                book2, cached2 = reader_parser.parse_book_bytes(ep_bytes, "sample.epub")
+                self.assertTrue(cached2)
+                self.assertEqual(book2.title, "Cached EPUB")
+                self.assertEqual(len(book2.chapters), len(book1.chapters))
+
+    def test_spaced_dash_normalization_preserves_hyphenated_words(self) -> None:
+        raw = "read-along text - A new clause -- and self-attention"
+        normalized = _SPACED_DASH_RE.sub(" — ", raw)
+        self.assertEqual(normalized, "read-along text — A new clause — and self-attention")
+
+    def test_external_media_and_language_scoped_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            books_dir = pathlib.Path(tmpdir) / "books"
+
+            media = MediaItem(
+                media_id="book1-p1-img0",
+                mime_type="image/png",
+                data=b"\x89PNG\r\n\x1a\nexternal-bytes",
+                alt="Diagram",
+            )
+            ch = Chapter(
+                chapter_id=0,
+                title="Page 1",
+                blocks=[ContentBlock(kind="image", media_id=media.media_id, alt="Diagram")],
+                is_parsed=True,
+                group_title="Chapter 1",
+            )
+            book = Book(
+                book_id="sha256test",
+                title="Bilingual PDF",
+                source_format="pdf",
+                chapters=[ch],
+                media={media.media_id: media},
+            )
+
+            with patch.object(reader_parser, "CACHE_BOOKS_DIR", books_dir):
+                orig_path = reader_parser.save_cached_book(book, target_language="Original")
+                en_path = reader_parser.save_cached_book(book, target_language="English")
+
+                self.assertEqual(orig_path, books_dir / "sha256test" / "original.json")
+                self.assertEqual(en_path, books_dir / "sha256test" / "english.json")
+                self.assertTrue((books_dir / "sha256test" / "media" / "book1-p1-img0.png").exists())
+                # Book JSON should reference the external file, not embed base64 bytes.
+                self.assertNotIn("data_b64", orig_path.read_text(encoding="utf-8"))
+
+                loaded = reader_parser.load_cached_book("sha256test", target_language="English")
+                self.assertIsNotNone(loaded)
+                self.assertEqual(loaded.media[media.media_id].data, b"\x89PNG\r\n\x1a\nexternal-bytes")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,8 @@
+INSTRUCTIONS.md
+models/
+voices/
+cache/
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/

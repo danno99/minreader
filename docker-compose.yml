@@ -1,0 +1,22 @@
+services:
+  minreader:
+    build: .
+    container_name: minreader
+    network_mode: host
+    environment:
+      MINREADER_HOST: "127.0.0.1"
+      MINREADER_PORT: "7777"
+      MINREADER_VLM_URL: "http://localhost:9000"
+      MINREADER_CACHE_DIR: "/data/cache/books"
+      MINREADER_MODELS_DIR: "/data/cache/models"
+      MINREADER_SETTINGS_PATH: "/data/cache/settings.json"
+    volumes:
+      # Persist settings.json, parsed books + media (books/{sha256}/), Kokoro weights (models/), and custom voices (voices/)
+      - "${HOME:-${USERPROFILE}}/.cache/minreader:/data/cache:z"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:7777/api/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
+    restart: unless-stopped

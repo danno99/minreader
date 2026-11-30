@@ -1,0 +1,1412 @@
+"""Kokoro-ONNX PDF/EPUB Read-Along Web App (NiceGUI)."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import html
+import json
+import logging
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from fastapi import HTTPException
+from fastapi.responses import JSONResponse, Response
+from nicegui import app, ui
+
+from models import CACHE_ROOT, Book, Chapter, MediaItem, Sentence
+from parser import (
+    DEFAULT_LANGUAGE,
+    DEFAULT_VLM_API_KEY,
+    DEFAULT_VLM_MODEL,
+    DEFAULT_VLM_URL,
+    create_demo_book,
+    load_cached_book,
+    parse_book_bytes,
+    parse_pdf_page_async,
+)
+from tts import DEFAULT_VOICE, KokoroTTSEngine, SynthesizedSentence
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+# Shared TTS engine (loads model once, shares LRU cache across requests).
+tts_engine = KokoroTTSEngine()
+# In-memory store for extracted PDF/EPUB images served via /api/media/{media_id}.
+media_store: dict[str, MediaItem] = {}
+# Max concurrent VLM page requests (matches llama-server --parallel slots).
+VLM_PARALLEL = max(1, int(os.environ.get("MINREADER_VLM_PARALLEL", "2")))
+# Persisted UI preferences (never stores reading position).
+SETTINGS_PATH = Path(
+    os.environ.get("MINREADER_SETTINGS_PATH", str(CACHE_ROOT / "settings.json"))
+)
+
+_SETTING_KEYS = (
+    "voice",
+    "speed",
+    "theme",
+    "font_name",
+    "font_size",
+    "max_width",
+    "line_height",
+    "text_align",
+    "para_style",
+    "continuous_scroll",
+    "vlm_url",
+    "vlm_model",
+    "vlm_api_key",
+    "target_language",
+)
+
+
+def _load_settings() -> dict:
+    if not SETTINGS_PATH.exists():
+        return {}
+    try:
+        data = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception as exc:
+        logger.warning("Could not load settings from %s: %s", SETTINGS_PATH, exc)
+        return {}
+
+
+def _save_settings(state: ReaderState) -> None:
+    try:
+        SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
+        payload = {k: getattr(state, k) for k in _SETTING_KEYS}
+        tmp = SETTINGS_PATH.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        tmp.replace(SETTINGS_PATH)
+    except Exception as exc:
+        logger.warning("Could not save settings to %s: %s", SETTINGS_PATH, exc)
+
+SPEED_OPTIONS = {
+    0.75: "0.75x",
+    1.0: "1.0x",
+    1.25: "1.25x",
+    1.5: "1.5x",
+    2.0: "2.0x",
+}
+
+LANGUAGE_OPTIONS = [
+    DEFAULT_LANGUAGE,
+    "English",
+    "Spanish",
+    "French",
+    "German",
+    "Japanese",
+    "Chinese",
+]
+
+FONT_PRESETS: dict[str, str] = {
+    "Serif (Georgia)": 'Georgia, "Iowan Old Style", "Liberation Serif", "Noto Serif", serif',
+    "Sans (System)": '-apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", "Noto Sans", sans-serif',
+    "Book (Charter)": 'Charter, "Bitstream Charter", "Palatino Linotype", "URW Palladio L", Georgia, serif',
+    "Classic (Garamond)": 'Garamond, "EB Garamond", "Hoefler Text", "Times New Roman", serif',
+    "Mono": '"JetBrains Mono", "Fira Code", "Liberation Mono", ui-monospace, monospace',
+}
+DEFAULT_FONT = "Serif (Georgia)"
+
+STATIC_DIR = Path(__file__).parent / "static"
+app.add_static_files("/static", str(STATIC_DIR))
+
+
+@app.get("/api/health")
+async def health_check() -> JSONResponse:
+    """Simple health check endpoint."""
+    return JSONResponse({"status": "ok", "tts_loaded": tts_engine.is_loaded})
+
+
+@app.get("/api/audio/{cache_key}")
+async def get_audio(cache_key: str) -> Response:
+    """Serve synthesized WAV bytes for a cached sentence."""
+    item = tts_engine.get_cached(cache_key)
+    if item is None:
+        raise HTTPException(status_code=404, detail="Audio chunk not found in cache")
+    return Response(
+        content=item.wav_bytes,
+        media_type="audio/wav",
+        headers={
+            "Cache-Control": "public, max-age=3600",
+            "Accept-Ranges": "bytes",
+        },
+    )
+
+
+@app.get("/api/media/{media_id}")
+async def get_media(media_id: str) -> Response:
+    """Serve an extracted PDF/EPUB image."""
+    item = media_store.get(media_id)
+    if item is None:
+        raise HTTPException(status_code=404, detail="Media item not found")
+    return Response(
+        content=item.data,
+        media_type=item.mime_type,
+        headers={"Cache-Control": "public, max-age=3600"},
+    )
+
+
+def _render_chapter_html(chapter: Chapter, chapter_idx: int) -> str:
+    """Render a chapter's HTML (directly from Markdown-rendered HTML for PDFs, or blocks for EPUBs)."""
+    if not chapter.is_parsed:
+        return (
+            f'<h1 class="reader-chapter-title">{html.escape(chapter.title)}</h1>\n'
+            f'<p class="reader-placeholder">'
+            f'<span>Waiting to parse {html.escape(chapter.title)}...</span>'
+            f"</p>"
+        )
+    if chapter.rendered_html:
+        return chapter.rendered_html
+
+    parts = [f'<h1 class="reader-chapter-title">{html.escape(chapter.title)}</h1>']
+
+    paragraphs: dict[int, list[Sentence]] = {}
+    for sent in chapter.sentences:
+        paragraphs.setdefault(sent.paragraph_index, []).append(sent)
+
+    def _spans_for_paragraph(p_idx: int, join_sentences: str = " ") -> str:
+        sent_chunks: list[str] = []
+        for sent in paragraphs.get(p_idx, []):
+            spans = [
+                f'<span id="word-{chapter_idx}-{w.word_id}" '
+                f'data-chapter="{chapter_idx}" '
+                f'data-sentence="{sent.sentence_id}" '
+                f'class="reader-word">{html.escape(w.text)}</span>'
+                for w in sent.words
+            ]
+            if spans:
+                sent_chunks.append(" ".join(spans))
+        return join_sentences.join(sent_chunks)
+
+    if chapter.blocks:
+        for blk in chapter.blocks:
+            if blk.kind == "image" and blk.media_id:
+                alt = html.escape(blk.alt or "Document figure")
+                parts.append(
+                    f'<figure class="reader-figure">'
+                    f'<img src="/api/media/{html.escape(blk.media_id)}" alt="{alt}" loading="lazy" />'
+                    f"</figure>"
+                )
+            elif blk.paragraph_index is not None:
+                if blk.kind == "code":
+                    inner = _spans_for_paragraph(blk.paragraph_index, join_sentences="\n")
+                    if inner:
+                        parts.append(f'<pre class="reader-code"><code>{inner}</code></pre>')
+                    continue
+                inner = _spans_for_paragraph(blk.paragraph_index)
+                if not inner:
+                    continue
+                if blk.kind == "heading":
+                    parts.append(f'<h2 class="reader-subheading">{inner}</h2>')
+                elif blk.kind == "caption":
+                    parts.append(f'<p class="reader-caption">{inner}</p>')
+                elif blk.kind == "callout":
+                    parts.append(f'<blockquote class="reader-callout">{inner}</blockquote>')
+                else:
+                    parts.append(f'<p class="reader-paragraph">{inner}</p>')
+    else:
+        for p_idx in sorted(paragraphs.keys()):
+            parts.append(f'<p class="reader-paragraph">{_spans_for_paragraph(p_idx)}</p>')
+
+    return "\n".join(parts)
+
+
+def _render_book_continuous_html(book: Book) -> str:
+    """Render all chapters/pages as continuous scrollable sections."""
+    sections: list[str] = []
+    for idx, ch in enumerate(book.chapters):
+        parsed_attr = "1" if ch.is_parsed else "0"
+        inner = _render_chapter_html(ch, idx)
+        sections.append(
+            f'<section id="chapter-{idx}" data-chapter="{idx}" '
+            f'data-parsed="{parsed_attr}" class="reader-section">{inner}</section>'
+        )
+    return "\n".join(sections)
+
+
+@dataclass
+class ReaderState:
+    """Per-client reading and playback state."""
+
+    book: Book = field(default_factory=create_demo_book)
+    chapter_idx: int = 0
+    sentence_idx: int = 0
+    word_id: int = 0
+    is_playing: bool = False
+    voice: str = DEFAULT_VOICE
+    speed: float = 1.0
+    theme: str = "dark"
+    font_name: str = DEFAULT_FONT
+    font_size: int = 19
+    max_width: str = "68ch"
+    line_height: float = 1.78
+    text_align: str = "left"
+    para_style: str = "spaced"
+    continuous_scroll: bool = True
+    vlm_url: str = field(default_factory=lambda: DEFAULT_VLM_URL)
+    vlm_model: str = field(default_factory=lambda: DEFAULT_VLM_MODEL)
+    vlm_api_key: str = field(default_factory=lambda: DEFAULT_VLM_API_KEY)
+    target_language: str = DEFAULT_LANGUAGE
+    loaded_synth: SynthesizedSentence | None = None
+    synth_generation: int = 0
+
+    @property
+    def current_chapter(self) -> Chapter | None:
+        if 0 <= self.chapter_idx < len(self.book.chapters):
+            return self.book.chapters[self.chapter_idx]
+        return None
+
+    @property
+    def current_sentence(self) -> Sentence | None:
+        ch = self.current_chapter
+        if ch and 0 <= self.sentence_idx < len(ch.sentences):
+            return ch.sentences[self.sentence_idx]
+        return None
+
+
+@ui.page("/")
+async def reader_page() -> None:
+    ui.add_head_html('<link rel="stylesheet" href="/static/reader.css">')
+    ui.add_body_html(
+        '<audio id="kokoro-audio" preload="auto" style="display:none;"></audio>'
+        '<script src="/static/reader.js"></script>'
+    )
+
+    saved = _load_settings()
+    state = ReaderState(**{k: saved[k] for k in _SETTING_KEYS if k in saved})
+    client = ui.context.client
+    dark_mode = ui.dark_mode(value=state.theme == "dark")
+    voices = [state.voice]
+
+    async def _load_voices_async() -> None:
+        did_set_busy = not tts_engine.is_loaded
+        if did_set_busy:
+            header_status_label.set_text("Loading TTS model...")
+            _set_vlm_busy(1)
+        try:
+            loaded_voices = await asyncio.to_thread(tts_engine.get_voices)
+            if loaded_voices:
+                if state.voice not in loaded_voices:
+                    state.voice = loaded_voices[0]
+                voice_select.set_options(loaded_voices, value=state.voice)
+        except Exception as exc:
+            logger.error("Failed to load Kokoro voices: %s", exc)
+            ui.notify(f"TTS model warning: {exc}", type="warning", timeout=8000)
+        finally:
+            if did_set_busy:
+                _set_vlm_busy(-1)
+            _update_header_status()
+
+    # --- Helper callbacks ---
+    def update_progress_label() -> None:
+        ch = state.current_chapter
+        total_ch = len(state.book.chapters)
+        if not ch:
+            progress_label.set_text("No document loaded")
+            return
+        total_sent = len(ch.sentences)
+        unit = "Page" if state.book.source_format == "pdf" else "Ch"
+        progress_label.set_text(
+            f"{unit} {state.chapter_idx + 1}/{total_ch} · Sent {state.sentence_idx + 1}/{total_sent}"
+        )
+
+    def update_play_button() -> None:
+        play_btn.props(f'icon={"pause" if state.is_playing else "play_arrow"}')
+
+    def prefetch_next() -> None:
+        ch = state.current_chapter
+        if not ch:
+            return
+        next_idx = state.sentence_idx + 1
+        if next_idx < len(ch.sentences):
+            tts_engine.prefetch_sentence(
+                state.book.book_id,
+                ch.chapter_id,
+                ch.sentences[next_idx],
+                voice=state.voice,
+                speed=state.speed,
+            )
+        elif state.chapter_idx + 1 < len(state.book.chapters):
+            next_ch = state.book.chapters[state.chapter_idx + 1]
+            if next_ch.sentences:
+                tts_engine.prefetch_sentence(
+                    state.book.book_id,
+                    next_ch.chapter_id,
+                    next_ch.sentences[0],
+                    voice=state.voice,
+                    speed=state.speed,
+                )
+
+    async def load_and_play_sentence(
+        sentence_idx: int,
+        target_word_id: int | None = None,
+        auto_play: bool = True,
+    ) -> None:
+        ch = state.current_chapter
+        if not ch or not (0 <= sentence_idx < len(ch.sentences)):
+            state.is_playing = False
+            update_play_button()
+            return
+
+        sent = ch.sentences[sentence_idx]
+        state.sentence_idx = sentence_idx
+        state.word_id = target_word_id if target_word_id is not None else sent.words[0].word_id
+        state.synth_generation += 1
+        gen = state.synth_generation
+        update_progress_label()
+
+        # Highlight target word immediately for instant visual feedback.
+        client.run_javascript(f"window.kokoroReader.highlightOnly({state.chapter_idx}, {state.word_id});")
+
+        try:
+            synth = await tts_engine.synthesize_sentence_async(
+                state.book.book_id,
+                ch.chapter_id,
+                sent,
+                voice=state.voice,
+                speed=state.speed,
+            )
+        except Exception as exc:
+            logger.exception("TTS synthesis failed")
+            ui.notify(f"Synthesis error: {exc}", type="negative")
+            state.is_playing = False
+            update_play_button()
+            return
+
+        # Ignore stale synthesis if user jumped elsewhere while this was running.
+        if gen != state.synth_generation:
+            return
+
+        state.loaded_synth = synth
+        start_sec = 0.0
+        for timing in synth.timings:
+            if timing.word_id == state.word_id:
+                start_sec = timing.start_sec
+                break
+
+        state.is_playing = auto_play
+        update_play_button()
+
+        audio_url = f"/api/audio/{synth.cache_key}"
+        timings_json = json.dumps([t.to_dict() for t in synth.timings])
+        client.run_javascript(
+            f"window.kokoroReader.loadAndPlay("
+            f"{json.dumps(audio_url)}, {timings_json}, {start_sec:.4f}, "
+            f"{state.chapter_idx}, {state.word_id}, {'true' if auto_play else 'false'});"
+        )
+        prefetch_next()
+
+    async def seek_to_word(
+        word_id: int,
+        chapter_idx: int | None = None,
+        auto_play: bool | None = None,
+    ) -> None:
+        if chapter_idx is not None and chapter_idx != state.chapter_idx:
+            if not (0 <= chapter_idx < len(state.book.chapters)):
+                return
+            state.chapter_idx = chapter_idx
+            state.loaded_synth = None
+            _set_active_chapter_button(chapter_idx)
+            if state.book.source_format == "pdf":
+                _schedule_batch(state.book, chapter_idx + 1)
+
+        ch = state.current_chapter
+        if not ch:
+            return
+        word = ch.get_word(word_id)
+        if word is None:
+            return
+
+        should_play = state.is_playing if auto_play is None else auto_play
+        state.word_id = word.word_id
+
+        # Fast path: word is in the currently loaded sentence with matching voice/speed.
+        loaded = state.loaded_synth
+        if (
+            loaded is not None
+            and loaded.book_id == state.book.book_id
+            and loaded.chapter_id == ch.chapter_id
+            and loaded.sentence_id == word.sentence_id
+            and loaded.voice == state.voice
+            and abs(loaded.speed - state.speed) < 1e-6
+        ):
+            start_sec = 0.0
+            for timing in loaded.timings:
+                if timing.word_id == word.word_id:
+                    start_sec = timing.start_sec
+                    break
+            state.sentence_idx = word.sentence_id
+            state.is_playing = should_play
+            update_play_button()
+            update_progress_label()
+            client.run_javascript(
+                f"window.kokoroReader.seekWithinCurrent("
+                f"{start_sec:.4f}, {state.chapter_idx}, {word.word_id}, {'true' if should_play else 'false'});"
+            )
+            return
+
+        # Different sentence: synthesize/load it and jump to word's start_sec.
+        await load_and_play_sentence(
+            word.sentence_id,
+            target_word_id=word.word_id,
+            auto_play=should_play,
+        )
+
+    async def toggle_play() -> None:
+        if state.is_playing:
+            state.is_playing = False
+            update_play_button()
+            client.run_javascript("window.kokoroReader.pause();")
+            return
+
+        ch = state.current_chapter
+        if not ch or not ch.sentences:
+            return
+
+        loaded = state.loaded_synth
+        if (
+            loaded is not None
+            and loaded.book_id == state.book.book_id
+            and loaded.chapter_id == ch.chapter_id
+            and loaded.sentence_id == state.sentence_idx
+            and loaded.voice == state.voice
+            and abs(loaded.speed - state.speed) < 1e-6
+        ):
+            state.is_playing = True
+            update_play_button()
+            client.run_javascript("window.kokoroReader.play();")
+            prefetch_next()
+        else:
+            await load_and_play_sentence(
+                state.sentence_idx,
+                target_word_id=state.word_id,
+                auto_play=True,
+            )
+
+    pending_pages: set[int] = set()
+    in_progress_pages: set[int] = set()
+    active_workers: set[asyncio.Task] = set()
+    page_waiters: dict[int, list[asyncio.Future]] = {}
+    chapter_buttons: dict[int, tuple[ui.button, str]] = {}
+    chapter_expansions: dict[int, ui.expansion] = {}
+    active_chapter_btn_idx: int | None = None
+    book_generation = 0
+    inflight_vlm_count = 0
+
+    def _set_vlm_busy(delta: int) -> None:
+        nonlocal inflight_vlm_count
+        inflight_vlm_count = max(0, inflight_vlm_count + delta)
+        try:
+            header_spinner.set_visibility(inflight_vlm_count > 0)
+        except Exception:
+            pass
+
+    def _set_active_chapter_button(idx: int) -> None:
+        nonlocal active_chapter_btn_idx
+        if active_chapter_btn_idx is not None and active_chapter_btn_idx in chapter_buttons:
+            try:
+                chapter_buttons[active_chapter_btn_idx][0].classes(remove="active-chapter")
+            except Exception:
+                pass
+        active_chapter_btn_idx = idx
+        if idx in chapter_buttons:
+            try:
+                chapter_buttons[idx][0].classes(add="active-chapter")
+            except Exception:
+                pass
+        if idx in chapter_expansions:
+            try:
+                chapter_expansions[idx].open()
+            except Exception:
+                pass
+
+    def _resolve_waiters(page_idx: int, exc: BaseException | None = None) -> None:
+        for fut in page_waiters.pop(page_idx, ()):
+            if not fut.done():
+                if isinstance(exc, asyncio.CancelledError):
+                    fut.cancel()
+                elif exc is not None:
+                    fut.set_exception(exc)
+                else:
+                    fut.set_result(page_idx)
+
+    def _cancel_parse_tasks() -> None:
+        pending_pages.clear()
+        for t in list(active_workers):
+            if not t.done():
+                t.cancel()
+        active_workers.clear()
+        in_progress_pages.clear()
+        for p_idx in list(page_waiters.keys()):
+            _resolve_waiters(p_idx, asyncio.CancelledError())
+
+    def _cancel_all_work() -> None:
+        """Stop playback and cancel all queued/in-flight VLM tasks (httpx.AsyncClient closes sockets natively)."""
+        state.is_playing = False
+        state.loaded_synth = None
+        state.synth_generation += 1
+        update_play_button()
+        client.run_javascript("window.kokoroReader.stop();")
+        _cancel_parse_tasks()
+
+    def _pump_queue(book: Book) -> None:
+        """Fill free VLM_PARALLEL slots with whichever queued pages are closest to state.chapter_idx."""
+        if state.book is not book or book.source_format != "pdf":
+            return
+        while len(active_workers) < VLM_PARALLEL and pending_pages:
+            next_page = min(
+                pending_pages,
+                key=lambda p: (abs(p - state.chapter_idx), 0 if p >= state.chapter_idx else 1),
+            )
+            pending_pages.discard(next_page)
+            if not (0 <= next_page < len(book.chapters)) or book.chapters[next_page].is_parsed:
+                _resolve_waiters(next_page)
+                continue
+            if next_page in in_progress_pages:
+                continue
+            in_progress_pages.add(next_page)
+            task = asyncio.create_task(_run_page_worker(book, next_page))
+            active_workers.add(task)
+
+    def _schedule_batch(book: Book, start_idx: int) -> list[int]:
+        """Enqueue a VLM_PARALLEL-sized batch into the priority queue and pump workers."""
+        if book.source_format != "pdf" or not (0 <= start_idx < len(book.chapters)):
+            return []
+        targets = [
+            i for i in range(start_idx, min(len(book.chapters), start_idx + VLM_PARALLEL))
+            if not book.chapters[i].is_parsed
+        ]
+        for i in targets:
+            if i not in in_progress_pages:
+                pending_pages.add(i)
+        _pump_queue(book)
+        return targets
+
+    async def _run_page_worker(book: Book, page_idx: int) -> None:
+        _set_vlm_busy(1)
+        err: BaseException | None = None
+        try:
+            await parse_pdf_page_async(
+                book,
+                page_idx,
+                vlm_url=state.vlm_url,
+                target_language=state.target_language,
+                vlm_model=state.vlm_model,
+                vlm_api_key=state.vlm_api_key,
+            )
+            media_store.update(book.media)
+            if state.book is book:
+                if page_idx in chapter_buttons:
+                    btn, base_label = chapter_buttons[page_idx]
+                    try:
+                        btn.set_text(_chapter_label(book.chapters[page_idx], base_label))
+                    except Exception:
+                        pass
+                try:
+                    _update_header_status()
+                except Exception:
+                    pass
+                if state.continuous_scroll and 0 <= page_idx < len(book.chapters):
+                    inner = _render_chapter_html(book.chapters[page_idx], page_idx)
+                    try:
+                        client.run_javascript(
+                            f"window.kokoroReader.updateSectionHtml({page_idx}, {json.dumps(inner)});"
+                        )
+                    except Exception:
+                        pass
+        except asyncio.CancelledError:
+            err = asyncio.CancelledError()
+            raise
+        except Exception as exc:
+            err = exc
+            logger.warning("Page %d parse failed: %s", page_idx + 1, exc)
+        finally:
+            _set_vlm_busy(-1)
+            in_progress_pages.discard(page_idx)
+            active_workers.discard(asyncio.current_task())
+            _resolve_waiters(page_idx, err)
+            if state.book is book:
+                _pump_queue(book)
+
+    async def _parse_batch(book: Book, start_idx: int, show_status: bool = False) -> None:
+        """Enqueue a VLM_PARALLEL batch and await its completion (optionally with status bar)."""
+        targets = _schedule_batch(book, start_idx)
+        if not targets:
+            return
+
+        my_gen = book_generation
+        loop = asyncio.get_running_loop()
+        futures: list[asyncio.Future] = []
+        for p_idx in targets:
+            if book.chapters[p_idx].is_parsed:
+                continue
+            fut: asyncio.Future = loop.create_future()
+            page_waiters.setdefault(p_idx, []).append(fut)
+            futures.append(fut)
+        if not futures:
+            return
+
+        done_count = 0
+        total = len(futures)
+        if show_status:
+            status_bar.set_visibility(True)
+            status_label.set_text(
+                f"Parsing pages {targets[0] + 1}–{targets[-1] + 1} via vision API..."
+            )
+            status_progress.set_value(0.0)
+
+        try:
+            for completed in asyncio.as_completed(futures):
+                await completed
+                if my_gen != book_generation:
+                    return
+                done_count += 1
+                if show_status:
+                    status_progress.set_value(done_count / total)
+                    status_label.set_text(
+                        f"Parsed {done_count} of {total} pages via vision API..."
+                    )
+        finally:
+            for f in futures:
+                if not f.done():
+                    f.cancel()
+            if show_status and my_gen == book_generation:
+                status_bar.set_visibility(False)
+
+    async def render_book_view(target_idx: int = 0) -> None:
+        """Render the full continuous-scroll document (or single page when in Page mode)."""
+        if not state.continuous_scroll:
+            await render_chapter(target_idx)
+            return
+
+        if not (0 <= target_idx < len(state.book.chapters)):
+            target_idx = 0
+        state.chapter_idx = target_idx
+        state.sentence_idx = 0
+        state.word_id = 0
+        state.is_playing = False
+        state.loaded_synth = None
+        state.synth_generation += 1
+        update_play_button()
+        client.run_javascript("window.kokoroReader.stop();")
+
+        book_title_label.set_text(state.book.title)
+        canvas_html.set_content(_render_book_continuous_html(state.book))
+        update_progress_label()
+        update_page_nav()
+        refresh_chapter_list()
+        client.run_javascript("window.kokoroReader.initScrollObserver();")
+        if target_idx > 0:
+            client.run_javascript(f"window.kokoroReader.scrollToChapter({target_idx}, true);")
+        else:
+            client.run_javascript("window.scrollTo({ top: 0, behavior: 'auto' });")
+
+        if state.book.source_format == "pdf":
+            _schedule_batch(state.book, target_idx)
+
+    async def render_chapter(chapter_idx: int, preserve_scroll_dom: bool = False) -> None:
+        if not (0 <= chapter_idx < len(state.book.chapters)):
+            return
+        state.chapter_idx = chapter_idx
+        state.sentence_idx = 0
+        state.word_id = 0
+        state.is_playing = False
+        state.loaded_synth = None
+        state.synth_generation += 1
+        gen = state.synth_generation
+        update_play_button()
+        client.run_javascript("window.kokoroReader.stop();")
+
+        ch = state.book.chapters[chapter_idx]
+        book_title_label.set_text(state.book.title)
+        _set_active_chapter_button(chapter_idx)
+
+        if state.continuous_scroll:
+            if not ch.is_parsed:
+                _cancel_parse_tasks()
+            if not preserve_scroll_dom:
+                client.run_javascript(f"window.kokoroReader.scrollToChapter({chapter_idx}, true);")
+        elif not ch.is_parsed and state.book.source_format == "pdf":
+            canvas_html.set_content(
+                f'<h1 class="reader-chapter-title">{html.escape(ch.title)}</h1>'
+                f'<p class="reader-placeholder">'
+                f'<span class="minreader-spinner"></span>'
+                f'<span>Parsing {html.escape(ch.title)} via llama.cpp...</span>'
+                f"</p>"
+            )
+
+        if not ch.is_parsed and state.book.source_format == "pdf":
+            progress_label.set_text(f"Parsing {ch.title}...")
+            try:
+                await _parse_batch(state.book, chapter_idx, show_status=True)
+            except Exception as exc:
+                logger.exception("PDF batch parse failed")
+                ui.notify(f"Failed to parse {ch.title}: {exc}", type="negative")
+                if not state.continuous_scroll:
+                    canvas_html.set_content(
+                        f'<h1 class="reader-chapter-title">{html.escape(ch.title)}</h1>'
+                        f'<p class="reader-paragraph">Error: {html.escape(str(exc))}</p>'
+                    )
+                return
+            if gen != state.synth_generation:
+                return
+            ch = state.book.chapters[chapter_idx]
+
+        if not state.continuous_scroll:
+            canvas_html.set_content(_render_chapter_html(ch, chapter_idx))
+        elif not preserve_scroll_dom:
+            client.run_javascript(f"window.kokoroReader.scrollToChapter({chapter_idx}, true);")
+
+        update_progress_label()
+        update_page_nav()
+        _set_active_chapter_button(chapter_idx)
+
+    def update_page_nav() -> None:
+        if state.continuous_scroll:
+            prev_page_btn.set_visibility(False)
+            next_page_btn.set_visibility(False)
+            return
+        total = len(state.book.chapters)
+        prev_page_btn.set_visibility(state.chapter_idx > 0)
+        next_page_btn.set_visibility(state.chapter_idx + 1 < total)
+        if state.chapter_idx > 0:
+            prev_page_btn.set_text(f"← {state.book.chapters[state.chapter_idx - 1].title}")
+        if state.chapter_idx + 1 < total:
+            next_page_btn.set_text(f"{state.book.chapters[state.chapter_idx + 1].title} →")
+
+    def _update_header_status(suffix: str = "") -> None:
+        total = len(state.book.chapters)
+        if state.book.book_id == "demo-book" or total == 0:
+            header_status_label.set_text("")
+            return
+        if state.book.source_format == "pdf":
+            parsed = sum(1 for c in state.book.chapters if c.is_parsed)
+            text = f"{parsed}/{total} parsed"
+        else:
+            text = f"{total} chapters"
+        if suffix:
+            text = f"{text} · {suffix}"
+        header_status_label.set_text(text)
+
+    def _chapter_label(ch: Chapter, label: str) -> str:
+        if state.book.source_format == "pdf":
+            marker = "●" if ch.is_parsed else "○"
+            return f"{marker}  {label}"
+        return label
+
+    def refresh_chapter_list() -> None:
+        nonlocal active_chapter_btn_idx
+        chapter_list_container.clear()
+        chapter_buttons.clear()
+        chapter_expansions.clear()
+        active_chapter_btn_idx = state.chapter_idx
+        has_groups = any(ch.group_title for ch in state.book.chapters)
+        with chapter_list_container:
+            if not has_groups:
+                for idx, ch in enumerate(state.book.chapters):
+                    is_active = idx == state.chapter_idx
+                    cls = "chapter-item active-chapter" if is_active else "chapter-item"
+                    btn = ui.button(_chapter_label(ch, ch.title), on_click=lambda i=idx: render_chapter(i))
+                    btn.props("flat no-caps align=left dense").classes(cls)
+                    chapter_buttons[idx] = (btn, ch.title)
+                return
+
+            # Group PDF pages into collapsible chapter dropdowns.
+            groups: list[tuple[str, list[tuple[int, Chapter]]]] = []
+            for idx, ch in enumerate(state.book.chapters):
+                g_title = ch.group_title or "Pages"
+                if not groups or groups[-1][0] != g_title:
+                    groups.append((g_title, [(idx, ch)]))
+                else:
+                    groups[-1][1].append((idx, ch))
+
+            for g_title, items in groups:
+                if len(items) == 1:
+                    idx, ch = items[0]
+                    is_active = idx == state.chapter_idx
+                    cls = "chapter-item active-chapter" if is_active else "chapter-item"
+                    btn = ui.button(_chapter_label(ch, g_title), on_click=lambda i=idx: render_chapter(i))
+                    btn.props("flat no-caps align=left dense").classes(cls)
+                    chapter_buttons[idx] = (btn, g_title)
+                    continue
+
+                is_current_group = any(idx == state.chapter_idx for idx, _ in items)
+                with ui.expansion(g_title, value=is_current_group).props("dense switch-toggle-side").classes("w-full chapter-expansion") as exp:
+                    with ui.column().classes("w-full gap-0.5 pl-3 pb-1"):
+                        for idx, ch in items:
+                            is_active = idx == state.chapter_idx
+                            cls = "chapter-item active-chapter" if is_active else "chapter-item"
+                            btn = ui.button(_chapter_label(ch, ch.title), on_click=lambda i=idx: render_chapter(i))
+                            btn.props("flat no-caps align=left dense").classes(cls)
+                            chapter_buttons[idx] = (btn, ch.title)
+                            chapter_expansions[idx] = exp
+
+    async def handle_upload(e) -> None:
+        nonlocal book_generation
+        book_generation += 1
+        my_gen = book_generation
+        _cancel_all_work()
+
+        try:
+            # NiceGUI 3/4 upload event compatibility
+            if hasattr(e, "file"):
+                filename = e.file.name
+                data = await e.file.read()
+            else:
+                filename = e.name
+                data = e.content.read()
+
+            book, from_cache = await asyncio.to_thread(
+                parse_book_bytes,
+                data,
+                filename,
+                state.target_language,
+            )
+            if my_gen != book_generation:
+                return
+            if not book.chapters:
+                ui.notify("No readable text found in this document.", type="warning")
+                return
+            media_store.clear()
+            media_store.update(book.media)
+            state.book = book
+            book_title_label.set_text(book.title)
+            upload_panel.set_visibility(False)
+            refresh_chapter_list()
+
+            if book.source_format == "pdf" and not book.chapters[0].is_parsed:
+                client.run_javascript("window.scrollTo({ top: 0, behavior: 'auto' });")
+                canvas_html.set_content(_render_book_continuous_html(book) if state.continuous_scroll else "")
+                await _parse_batch(book, 0, show_status=True)
+                if my_gen != book_generation:
+                    return
+                await render_book_view(0)
+                _update_header_status()
+            else:
+                await render_book_view(0)
+                _update_header_status("cached" if from_cache else "")
+        except asyncio.CancelledError:
+            return
+        except Exception as exc:
+            if my_gen != book_generation:
+                return
+            logger.exception("Upload parse failed")
+            ui.notify(f"Could not open file: {exc}", type="negative")
+
+    async def on_language_change(e) -> None:
+        state.target_language = e.value
+        _save_settings(state)
+        if state.book.source_format == "pdf":
+            cached = await asyncio.to_thread(
+                load_cached_book, state.book.book_id, state.target_language
+            )
+            if cached is not None:
+                cached.pdf_bytes = state.book.pdf_bytes
+                media_store.update(cached.media)
+                state.book = cached
+            else:
+                for ch in state.book.chapters:
+                    ch.is_parsed = False
+            await render_book_view(state.chapter_idx)
+
+    async def on_voice_change(e) -> None:
+        state.voice = e.value
+        _save_settings(state)
+        state.loaded_synth = None
+        if state.is_playing:
+            await load_and_play_sentence(state.sentence_idx, target_word_id=state.word_id, auto_play=True)
+
+    async def on_speed_change(e) -> None:
+        state.speed = float(e.value)
+        _save_settings(state)
+        state.loaded_synth = None
+        if state.is_playing:
+            await load_and_play_sentence(state.sentence_idx, target_word_id=state.word_id, auto_play=True)
+
+    def set_theme(theme: str) -> None:
+        state.theme = theme
+        _save_settings(state)
+        if theme == "dark":
+            dark_mode.enable()
+        else:
+            dark_mode.disable()
+        for name, dot_btn in theme_dots.items():
+            if name == theme:
+                dot_btn.classes(add="active-theme")
+            else:
+                dot_btn.classes(remove="active-theme")
+        client.run_javascript(f"window.kokoroReader.applyTheme({json.dumps(theme)});")
+
+    def _font_css(font_name: str) -> str:
+        if font_name in FONT_PRESETS:
+            return FONT_PRESETS[font_name]
+        safe = font_name.replace('"', '\\"')
+        return f'"{safe}", Georgia, serif'
+
+    def _apply_typography() -> None:
+        client.run_javascript(
+            f"window.kokoroReader.applyTypography("
+            f"{json.dumps(_font_css(state.font_name))}, "
+            f"{state.font_size}, "
+            f"{json.dumps(state.max_width)}, "
+            f"{state.line_height:.2f}, "
+            f"{json.dumps(state.text_align)}, "
+            f"{json.dumps(state.para_style)});"
+        )
+
+    def on_font_change(e) -> None:
+        if not e.value:
+            return
+        state.font_name = str(e.value)
+        _save_settings(state)
+        _apply_typography()
+
+    async def load_local_fonts(silent_only: bool = False) -> None:
+        flag = "true" if silent_only else "false"
+        res = await client.run_javascript(f"window.kokoroReader.loadLocalFonts({flag});", timeout=15.0)
+        if not isinstance(res, dict) or not res.get("supported"):
+            if not silent_only:
+                ui.notify("Local font discovery requires a Chromium browser (Chrome, Edge, Brave).", type="info")
+            return
+        families = res.get("families") or []
+        if not families:
+            if not silent_only:
+                msg = res.get("error") or "No local fonts returned (permission may have been denied)."
+                ui.notify(msg, type="warning")
+            return
+        merged = list(FONT_PRESETS.keys()) + [f for f in families if f not in FONT_PRESETS]
+        if state.font_name not in merged:
+            merged.append(state.font_name)
+        font_select.set_options(merged, value=state.font_name)
+        if not silent_only:
+            ui.notify(f"Loaded {len(families)} local system fonts", type="positive")
+
+    def adjust_font_size(delta: int) -> None:
+        state.font_size = max(14, min(30, state.font_size + delta))
+        font_size_label.set_text(f"{state.font_size}px")
+        _save_settings(state)
+        _apply_typography()
+
+    def _set_active_group(group: dict[str, ui.button], active_key: str) -> None:
+        for key, btn in group.items():
+            if key == active_key:
+                btn.classes(add="active-mode")
+            else:
+                btn.classes(remove="active-mode")
+
+    def set_max_width(val: str) -> None:
+        state.max_width = val
+        _set_active_group(width_btns, val)
+        _save_settings(state)
+        _apply_typography()
+
+    def set_line_height(val: float) -> None:
+        state.line_height = val
+        _set_active_group(lh_btns, str(val))
+        _save_settings(state)
+        _apply_typography()
+
+    def set_text_align(val: str) -> None:
+        state.text_align = val
+        _set_active_group(align_btns, val)
+        _save_settings(state)
+        _apply_typography()
+
+    def set_para_style(val: str) -> None:
+        state.para_style = val
+        _set_active_group(para_btns, val)
+        _save_settings(state)
+        _apply_typography()
+
+    async def set_scroll_mode(continuous: bool) -> None:
+        if state.continuous_scroll == continuous:
+            return
+        state.continuous_scroll = continuous
+        _save_settings(state)
+        if continuous:
+            scroll_mode_btn.classes(add="active-mode")
+            page_mode_btn.classes(remove="active-mode")
+        else:
+            page_mode_btn.classes(add="active-mode")
+            scroll_mode_btn.classes(remove="active-mode")
+        await render_book_view(state.chapter_idx)
+
+    # --- Client -> Server Events ---
+    async def on_word_click(e) -> None:
+        word_id = e.args.get("word_id")
+        ch_idx = e.args.get("chapter_idx")
+        if isinstance(word_id, int):
+            await seek_to_word(
+                word_id,
+                chapter_idx=ch_idx if isinstance(ch_idx, int) else None,
+                auto_play=True,
+            )
+
+    async def on_audio_ended(_e) -> None:
+        if not state.is_playing:
+            return
+        ch = state.current_chapter
+        if not ch:
+            return
+        next_sent = state.sentence_idx + 1
+        if next_sent < len(ch.sentences):
+            await load_and_play_sentence(next_sent, auto_play=True)
+        elif state.chapter_idx + 1 < len(state.book.chapters):
+            await render_chapter(state.chapter_idx + 1, preserve_scroll_dom=True)
+            await load_and_play_sentence(0, auto_play=True)
+        else:
+            state.is_playing = False
+            update_play_button()
+
+    async def on_chapter_visible(e) -> None:
+        ch_idx = e.args.get("chapter_idx")
+        if not isinstance(ch_idx, int) or state.book.source_format != "pdf":
+            return
+        if not (0 <= ch_idx < len(state.book.chapters)):
+            return
+        # Never leave an unparsed gap between the current page and the visible placeholder (scrolling up or down).
+        if ch_idx < state.chapter_idx:
+            end_idx = ch_idx
+            while end_idx < state.chapter_idx - 1 and not state.book.chapters[end_idx + 1].is_parsed:
+                end_idx += 1
+            start_idx = max(0, end_idx - VLM_PARALLEL + 1)
+        else:
+            start_idx = ch_idx
+            while start_idx > state.chapter_idx + 1 and not state.book.chapters[start_idx - 1].is_parsed:
+                start_idx -= 1
+        _schedule_batch(state.book, start_idx)
+
+    async def on_chapter_active(e) -> None:
+        if state.is_playing or not state.continuous_scroll:
+            return
+        ch_idx = e.args.get("chapter_idx")
+        if isinstance(ch_idx, int) and 0 <= ch_idx < len(state.book.chapters) and ch_idx != state.chapter_idx:
+            state.chapter_idx = ch_idx
+            state.sentence_idx = 0
+            state.word_id = 0
+            update_progress_label()
+            _set_active_chapter_button(ch_idx)
+            client.run_javascript("window.kokoroReader.scrollSidebarToActive();")
+
+    async def on_reader_key(e) -> None:
+        action = e.args.get("action")
+        if action == "prev-page" and state.chapter_idx > 0:
+            await render_chapter(state.chapter_idx - 1)
+            return
+        if action == "next-page" and state.chapter_idx + 1 < len(state.book.chapters):
+            await render_chapter(state.chapter_idx + 1)
+            return
+
+        ch = state.current_chapter
+        if not ch or not ch.sentences:
+            return
+
+        if action == "toggle":
+            await toggle_play()
+        elif action in ("next-word", "prev-word"):
+            # Sync with whatever word is currently highlighted in the browser.
+            pos = await client.run_javascript("window.kokoroReader.getActivePosition();")
+            base_wid = (
+                pos.get("word_id")
+                if isinstance(pos, dict) and isinstance(pos.get("word_id"), int)
+                else state.word_id
+            )
+            delta = 1 if action == "next-word" else -1
+            target_wid = max(0, min(ch.word_count - 1, base_wid + delta))
+            await seek_to_word(target_wid, auto_play=state.is_playing)
+        elif action == "next-sentence":
+            target_sent = min(len(ch.sentences) - 1, state.sentence_idx + 1)
+            await load_and_play_sentence(target_sent, auto_play=state.is_playing)
+        elif action == "prev-sentence":
+            target_sent = max(0, state.sentence_idx - 1)
+            await load_and_play_sentence(target_sent, auto_play=state.is_playing)
+
+    ui.on("word-click", on_word_click)
+    ui.on("audio-ended", on_audio_ended)
+    ui.on("reader-key", on_reader_key)
+    ui.on("chapter-visible", on_chapter_visible)
+    ui.on("chapter-active", on_chapter_active)
+
+    # --- Layout: Header, Collapsible Sidebar, Reading Canvas, Floating Controls ---
+    with ui.left_drawer(value=False, fixed=True).props("width=320").classes("reader-drawer p-0") as drawer:
+        with ui.column().classes("sidebar-shell w-full p-3.5 gap-2.5"):
+            # Compact top toolbar: title + Open Book & Settings toggles
+            with ui.row().classes("w-full items-center justify-between no-wrap"):
+                ui.label("Chapters").classes("text-xs font-semibold uppercase tracking-wider opacity-70")
+                with ui.row().classes("items-center gap-1"):
+                    ui.button(
+                        "Open",
+                        icon="upload_file",
+                        on_click=lambda: upload_panel.set_visibility(not upload_panel.visible),
+                    ).props("flat dense no-caps size=sm").classes("control-pill px-2.5 text-xs")
+                    ui.button(
+                        icon="tune",
+                        on_click=lambda: vlm_panel.set_visibility(not vlm_panel.visible),
+                    ).props("flat round dense size=sm").tooltip("Vision API & Translation")
+
+            # Collapsible Open Book dropzone (hidden once a book is loaded, or toggled via Open)
+            with ui.column().classes("sidebar-card w-full gap-1.5") as upload_panel:
+                ui.upload(
+                    label="Drop PDF or EPUB here",
+                    auto_upload=True,
+                    on_upload=handle_upload,
+                ).props('accept=".pdf,.epub" flat bordered').classes("w-full compact-upload")
+
+            def _on_vlm_url_change(e) -> None:
+                state.vlm_url = (e.value or "").strip() or DEFAULT_VLM_URL
+                _save_settings(state)
+
+            def _on_vlm_model_change(e) -> None:
+                state.vlm_model = (e.value or "").strip()
+                _save_settings(state)
+
+            def _on_vlm_key_change(e) -> None:
+                state.vlm_api_key = (e.value or "").strip()
+                _save_settings(state)
+
+            # Collapsible Vision API & Translation settings (closed by default to maximize chapter space)
+            with ui.column().classes("sidebar-card w-full gap-2") as vlm_panel:
+                ui.label("Vision API & Translation").classes("aa-section-label m-0")
+                ui.input(
+                    label="Base URL",
+                    value=state.vlm_url,
+                    on_change=_on_vlm_url_change,
+                ).props("dense outlined").classes("w-full text-xs")
+
+                ui.input(
+                    label="Model (optional)",
+                    value=state.vlm_model,
+                    on_change=_on_vlm_model_change,
+                ).props("dense outlined").classes("w-full text-xs")
+
+                ui.input(
+                    label="API Key (optional)",
+                    value=state.vlm_api_key,
+                    password=True,
+                    password_toggle_button=True,
+                    on_change=_on_vlm_key_change,
+                ).props("dense outlined").classes("w-full text-xs")
+
+                ui.select(
+                    label="PDF Translation",
+                    options=LANGUAGE_OPTIONS,
+                    value=state.target_language,
+                    on_change=on_language_change,
+                ).props("dense outlined options-dense").classes("w-full text-xs")
+            vlm_panel.set_visibility(False)
+
+            # Roomy, independently scrollable chapters list
+            with ui.element("div").classes("sidebar-scroll w-full"):
+                chapter_list_container = ui.column().classes("w-full gap-0.5 pb-6")
+
+    with ui.header(elevated=False).classes("reader-header px-4 py-1.5 items-center justify-between no-wrap"):
+        with ui.row().classes("items-center gap-2.5 min-w-0"):
+            ui.button(icon="menu", on_click=drawer.toggle).props("flat round dense size=sm").tooltip("Library & Chapters")
+            ui.label("minReader").classes("brand-badge hidden sm:inline-block")
+            book_title_label = ui.label(state.book.title).classes(
+                "text-sm font-medium truncate max-w-[160px] sm:max-w-xs md:max-w-md opacity-90"
+            )
+            header_spinner = ui.spinner(size="xs", color="amber-8")
+            header_spinner.set_visibility(False)
+            header_status_label = ui.label("").classes("subtle-meta hidden md:inline-block")
+
+        with ui.row().classes("items-center gap-2.5 no-wrap"):
+            # View mode segmented pill (Scroll | Page)
+            with ui.element("div").classes("control-pill"):
+                scroll_mode_btn = ui.button(
+                    "Scroll", on_click=lambda: set_scroll_mode(True)
+                ).props("flat dense no-caps").classes(
+                    "mode-btn active-mode" if state.continuous_scroll else "mode-btn"
+                )
+                page_mode_btn = ui.button(
+                    "Page", on_click=lambda: set_scroll_mode(False)
+                ).props("flat dense no-caps").classes(
+                    "mode-btn" if state.continuous_scroll else "mode-btn active-mode"
+                )
+
+            # Typography & Layout popover button (Aa)
+            width_btns: dict[str, ui.button] = {}
+            lh_btns: dict[str, ui.button] = {}
+            align_btns: dict[str, ui.button] = {}
+            para_btns: dict[str, ui.button] = {}
+
+            with ui.button("Aa").props("flat dense no-caps").classes(
+                "control-pill px-3 py-1 text-xs font-semibold"
+            ).tooltip("Typography & Layout"):
+                with ui.menu().props('anchor="bottom right" self="top right"').classes("aa-menu"):
+                    with ui.column().classes("w-full gap-3"):
+                        # Font family + local fonts
+                        initial_fonts = list(FONT_PRESETS.keys())
+                        if state.font_name not in initial_fonts:
+                            initial_fonts.append(state.font_name)
+                        with ui.column().classes("w-full gap-1"):
+                            ui.label("Font").classes("aa-section-label")
+                            with ui.row().classes("w-full items-center gap-1 no-wrap"):
+                                font_select = ui.select(
+                                    options=initial_fonts,
+                                    value=state.font_name,
+                                    on_change=on_font_change,
+                                ).props("dense outlined options-dense").classes("flex-1 text-xs")
+                                ui.button(icon="font_download", on_click=lambda: load_local_fonts(False)).props(
+                                    "flat round dense size=sm"
+                                ).tooltip("Load local system fonts")
+
+                        # Font size
+                        with ui.row().classes("w-full items-center justify-between"):
+                            ui.label("Size").classes("aa-section-label m-0")
+                            with ui.element("div").classes("control-pill gap-1"):
+                                ui.button("A-", on_click=lambda: adjust_font_size(-2)).props(
+                                    "flat dense no-caps"
+                                ).classes("mode-btn")
+                                font_size_label = ui.label(f"{state.font_size}px").classes(
+                                    "subtle-meta px-1.5 font-medium"
+                                )
+                                ui.button("A+", on_click=lambda: adjust_font_size(2)).props(
+                                    "flat dense no-caps"
+                                ).classes("mode-btn")
+
+                        # Column width
+                        with ui.column().classes("w-full gap-1"):
+                            ui.label("Width").classes("aa-section-label")
+                            with ui.element("div").classes("control-pill w-full justify-between"):
+                                for label, val in (("Narrow", "56ch"), ("Medium", "68ch"), ("Wide", "84ch")):
+                                    cls = "mode-btn flex-1 active-mode" if state.max_width == val else "mode-btn flex-1"
+                                    width_btns[val] = ui.button(
+                                        label, on_click=lambda v=val: set_max_width(v)
+                                    ).props("flat dense no-caps").classes(cls)
+
+                        # Line spacing
+                        with ui.column().classes("w-full gap-1"):
+                            ui.label("Line Spacing").classes("aa-section-label")
+                            with ui.element("div").classes("control-pill w-full justify-between"):
+                                for label, val in (("Compact", 1.5), ("Normal", 1.78), ("Airy", 2.05)):
+                                    cls = "mode-btn flex-1 active-mode" if abs(state.line_height - val) < 0.01 else "mode-btn flex-1"
+                                    lh_btns[str(val)] = ui.button(
+                                        label, on_click=lambda v=val: set_line_height(v)
+                                    ).props("flat dense no-caps").classes(cls)
+
+                        # Text alignment
+                        with ui.column().classes("w-full gap-1"):
+                            ui.label("Alignment").classes("aa-section-label")
+                            with ui.element("div").classes("control-pill w-full justify-between"):
+                                for label, val in (("Left", "left"), ("Justify", "justify")):
+                                    cls = "mode-btn flex-1 active-mode" if state.text_align == val else "mode-btn flex-1"
+                                    align_btns[val] = ui.button(
+                                        label, on_click=lambda v=val: set_text_align(v)
+                                    ).props("flat dense no-caps").classes(cls)
+
+                        # Paragraph style
+                        with ui.column().classes("w-full gap-1"):
+                            ui.label("Paragraphs").classes("aa-section-label")
+                            with ui.element("div").classes("control-pill w-full justify-between"):
+                                for label, val in (("Spaced", "spaced"), ("Book Indent", "indented")):
+                                    cls = "mode-btn flex-1 active-mode" if state.para_style == val else "mode-btn flex-1"
+                                    para_btns[val] = ui.button(
+                                        label, on_click=lambda v=val: set_para_style(v)
+                                    ).props("flat dense no-caps").classes(cls)
+
+            # Theme color swatches pill (Light / Sepia / Dark)
+            theme_dots: dict[str, ui.button] = {}
+            with ui.element("div").classes("control-pill gap-2 px-2.5 py-1.5"):
+                for t_name, t_label, t_bg in (
+                    ("light", "Light theme", "#fafaf8"),
+                    ("sepia", "Sepia theme", "#efe2c6"),
+                    ("dark", "Dark theme", "#1b1e25"),
+                ):
+                    active_cls = "theme-dot active-theme" if state.theme == t_name else "theme-dot"
+                    dot = (
+                        ui.button("", on_click=lambda n=t_name: set_theme(n))
+                        .props("flat round unelevated")
+                        .classes(active_cls)
+                        .style(f"background-color: {t_bg} !important;")
+                        .tooltip(t_label)
+                    )
+                    theme_dots[t_name] = dot
+
+    with ui.column().classes("w-full items-center"):
+        with ui.column().classes("floating-status gap-1.5") as status_bar:
+            status_label = ui.label("").classes("text-xs font-medium")
+            status_progress = ui.linear_progress(value=0.0, show_value=False).props("color=amber-8 rounded")
+        status_bar.set_visibility(False)
+
+        canvas_html = ui.html("", sanitize=False).classes("reader-canvas w-full")
+
+        with ui.row().classes("w-full max-w-2xl px-6 pb-28 justify-between items-center"):
+            prev_page_btn = ui.button(
+                "← Previous",
+                on_click=lambda: render_chapter(state.chapter_idx - 1),
+            ).props("flat no-caps dense").classes("subtle-meta")
+            next_page_btn = ui.button(
+                "Next →",
+                on_click=lambda: render_chapter(state.chapter_idx + 1),
+            ).props("flat no-caps dense").classes("subtle-meta")
+
+    # Minimal floating bottom control bar
+    with ui.element("div").classes("floating-bar"):
+        play_btn = ui.button(icon="play_arrow", on_click=toggle_play).props("round dense unelevated color=amber-8")
+
+        ui.select(
+            options=SPEED_OPTIONS,
+            value=state.speed,
+            on_change=on_speed_change,
+        ).props("dense borderless options-dense").classes("w-14 text-xs")
+
+        ui.separator().props("vertical").classes("h-4 opacity-25")
+
+        voice_select = ui.select(
+            options=voices,
+            value=state.voice,
+            on_change=on_voice_change,
+        ).props("dense borderless options-dense").classes("w-28 text-xs")
+
+        ui.separator().props("vertical").classes("h-4 opacity-25")
+
+        progress_label = ui.label("").classes("subtle-meta px-1")
+
+    # Initial render
+    await render_book_view(0)
+    client.run_javascript(f"window.kokoroReader.applyTheme({json.dumps(state.theme)});")
+    _apply_typography()
+    asyncio.create_task(_load_voices_async())
+    asyncio.create_task(load_local_fonts(silent_only=True))
+
+
+def _parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="minReader — Local PDF & EPUB Read-Along Web App")
+    parser.add_argument(
+        "--host",
+        default=os.environ.get("MINREADER_HOST", "127.0.0.1"),
+        help="Host interface to bind (default: 127.0.0.1 or MINREADER_HOST)",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=int(os.environ.get("MINREADER_PORT", "7777")),
+        help="Port to serve the web UI on (default: 7777 or MINREADER_PORT)",
+    )
+    parser.add_argument(
+        "--vlm-url",
+        default=None,
+        help=f"Default llama.cpp server URL for PDF parsing (default: {DEFAULT_VLM_URL} or MINREADER_VLM_URL)",
+    )
+    parser.add_argument(
+        "--open",
+        action="store_true",
+        help="Automatically open the reader in your default web browser",
+    )
+    return parser.parse_args()
+
+
+if __name__ in {"__main__", "__mp_main__"}:
+    args = _parse_args()
+    if args.vlm_url:
+        os.environ["MINREADER_VLM_URL"] = args.vlm_url
+        DEFAULT_VLM_URL = args.vlm_url
+    ui.run(
+        title="minReader",
+        host=args.host,
+        port=args.port,
+        reload=False,
+        show=args.open,
+    )
