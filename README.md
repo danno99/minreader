@@ -10,10 +10,12 @@ A minimal, distraction-free, 100% Python **PDF & EPUB read-along web application
 - **Code-Aware Read-Along:** Fenced code blocks and standalone code lines are rendered cleanly on screen with monospace styling while **automatically skipped by Kokoro TTS**, so technical books read smoothly without narrating raw syntax.
 - **Inline Images & Figure Captions:** Extracts and displays embedded images from both PDFs (decoded to browser-safe RGB PNGs, ordered top-to-bottom) and EPUBs inline with their aligned figure captions.
 - **Grouped Chapter Sidebar:** Automatically groups PDF pages into collapsible chapter dropdowns from the PDF Table of Contents (or 10-page sections when no TOC exists)—never a flat `Page 1..400` list. Single-page chapters render directly without a dropdown, and live `●`/`○` dots show which pages are parsed.
-- **Fast Startup + Priority Lazy Loading:** Parses pages in parallel (`MINREADER_VLM_PARALLEL`, default `2`) using a priority queue centered on your current reading position, with a top-bar progress indicator and background read-ahead.
+- **Fast Startup + Live Priority Queue:** Parses pages in parallel (`MINREADER_VLM_PARALLEL`, default `2`) using a priority queue centered on your current reading position, with a live header queue indicator (`[ ● 5  ● 6 ‹‹ 7 ‹ 8 ]`) that dynamically re-orders as you navigate without cancelling in-flight work.
+- **Local Dictionary & "Explain This":** Double-click any word (or drag-select any phrase/code snippet → `✦ Explain`) for an instant context-aware definition or plain-English explanation from your already-running local `llama-server` / vision API.
+- **In-Book Search:** Press `/` or `Ctrl+K` (or use the sidebar search box) to search across all parsed pages/chapters with highlighted snippets and instant jump-to-match.
 - **SHA-256 Parsed-Book Caching:** Caches each book in `~/.cache/minreader/books/{sha256}/` (`original.json`, `{lang}.json`, and `media/`) so reopening, switching languages, or deleting a book's cache is instant—with **no duplicated book files**, **no audio disk cache**, and **no reading-position persistence**.
 - **Custom Voices:** Supports all 54 built-in Kokoro voices plus custom `.npy` voice style embeddings dropped into `~/.cache/minreader/voices/`.
-- **Clean Reading UI:** Built with NiceGUI; includes **Continuous Scroll** (default) or **Page** view, **Dark** (default), **Light**, and **Sepia** themes, an **`Aa` Typography & Layout popover** (curated + local system fonts, size, column width, line spacing, alignment, book-indent paragraphs), and `0.75x`–`2.0x` playback speeds.
+- **Clean Reading UI:** Built with NiceGUI; includes **Continuous Scroll** (default) or **Page** view, **Focus Mode** (`F`), **Dark** (default), **Light**, and **Sepia** themes, an **`Aa` Typography & Layout popover** (curated + local system fonts, size, column width, line spacing, alignment, book-indent paragraphs, and **2-Page Spread** on wide screens), and `0.75x`–`2.0x` playback speeds.
 
 ---
 
@@ -135,7 +137,7 @@ Then open **http://127.0.0.1:7777**.
 | `/` or `Ctrl + K` | Open in-book search across parsed pages/chapters |
 | `F` / `Esc` | Toggle / exit Focus Mode (auto-hides header & controls until mouse moves) |
 | **Click any word** | Jump highlight & playback directly to that word |
-| **Select text** or **`Alt + Click` word** | Local Dictionary / **Explain This** via your configured LLM/VLM |
+| **Double-click word**, **Select text**, or **`Alt + Click`** | Local Dictionary / **Explain This** via your configured LLM/VLM |
 
 ---
 

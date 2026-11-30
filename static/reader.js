@@ -380,6 +380,7 @@
   }
 
   document.addEventListener('mouseup', function(e) {
+    if (e.detail >= 2) return;
     if (explainBtn && explainBtn.contains(e.target)) return;
     setTimeout(function() {
       const sel = window.getSelection();
@@ -411,21 +412,73 @@
     }, 10);
   });
 
+  let downPos = null;
+  let wasDragSelect = false;
+  let wordClickTimer = null;
+
+  function cancelPendingWordClick() {
+    if (wordClickTimer) {
+      clearTimeout(wordClickTimer);
+      wordClickTimer = null;
+    }
+  }
+
   document.addEventListener('mousedown', function(e) {
     if (explainBtn && !explainBtn.contains(e.target)) {
       hideExplainBtn();
     }
+    if (e.detail >= 2) {
+      cancelPendingWordClick();
+    }
+    downPos = { x: e.clientX, y: e.clientY };
+    wasDragSelect = false;
   });
+
+  document.addEventListener('mouseup', function(e) {
+    if (downPos) {
+      const dist = Math.hypot(e.clientX - downPos.x, e.clientY - downPos.y);
+      if (dist > 4) {
+        wasDragSelect = true;
+        cancelPendingWordClick();
+      }
+      downPos = null;
+    }
+  }, true);
 
   window.addEventListener('scroll', hideExplainBtn, { passive: true });
 
-  // Delegate clicks on any .reader-word span (Alt+Click triggers instant word lookup).
+  // Double-click any word -> instant dictionary/explanation lookup without moving cursor.
+  document.addEventListener('dblclick', function(e) {
+    const target = e.target.closest('.reader-word');
+    if (!target) return;
+    cancelPendingWordClick();
+    hideExplainBtn();
+    const sel = window.getSelection ? window.getSelection().toString().trim() : '';
+    const word = sel || (target.textContent || '').trim();
+    if (word && typeof emitEvent === 'function') {
+      emitEvent('lookup-request', { text: word, context: getBlockContext(target) });
+    }
+  });
+
+  // Delegate clicks on any .reader-word span:
+  // - Single click (no drag, no selection, not double-click) -> jump & read
+  // - Double-click -> instant word lookup without moving cursor
+  // - Drag-select -> select text & show "✦ Explain" without moving cursor
+  // - Alt+Click -> instant word lookup without moving cursor
   document.addEventListener('click', function(e) {
     const target = e.target.closest('.reader-word');
     if (!target) return;
+    if (e.detail >= 2 || wasDragSelect) {
+      cancelPendingWordClick();
+      return;
+    }
     const selText = window.getSelection ? window.getSelection().toString().trim() : '';
-    if (selText) return;
+    if (selText) {
+      cancelPendingWordClick();
+      return;
+    }
     if (e.altKey) {
+      cancelPendingWordClick();
       e.preventDefault();
       e.stopPropagation();
       const word = (target.textContent || '').trim();
@@ -439,7 +492,13 @@
     const lastDash = idStr.lastIndexOf('-');
     const wordId = lastDash >= 0 ? parseInt(idStr.slice(lastDash + 1), 10) : NaN;
     if (!Number.isNaN(chIdx) && !Number.isNaN(wordId) && typeof emitEvent === 'function') {
-      emitEvent('word-click', { chapter_idx: chIdx, word_id: wordId });
+      cancelPendingWordClick();
+      wordClickTimer = setTimeout(function() {
+        wordClickTimer = null;
+        const activeSel = window.getSelection ? window.getSelection().toString().trim() : '';
+        if (activeSel) return;
+        emitEvent('word-click', { chapter_idx: chIdx, word_id: wordId });
+      }, 300);
     }
   });
 

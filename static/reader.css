@@ -784,19 +784,19 @@ html, body {
   right: 1.25rem;
   bottom: 5.25rem;
   z-index: 2300;
-  width: min(400px, calc(100vw - 2rem));
-  max-height: 55vh;
+  width: min(460px, calc(100vw - 2rem));
+  max-height: 62vh;
   overflow-y: auto;
   background-color: var(--bg-surface);
   color: var(--text-primary);
   border: 1px solid var(--border-subtle);
   border-radius: 14px;
   box-shadow: 0 16px 42px rgba(0, 0, 0, 0.34);
-  padding: 0.9rem 1.05rem;
+  padding: 1.05rem 1.2rem;
 }
 
 .lookup-query {
-  font-size: 0.8rem;
+  font-size: 0.96rem;
   font-weight: 650;
   color: var(--accent);
   display: -webkit-box;
@@ -806,8 +806,8 @@ html, body {
 }
 
 .lookup-body {
-  font-size: 0.86rem;
-  line-height: 1.55;
+  font-size: 1.02rem;
+  line-height: 1.62;
   color: var(--text-primary);
 }
 
