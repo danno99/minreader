@@ -502,6 +502,67 @@ async def _vlm_parse_page_async(
     return str((data.get("choices") or [{}])[0].get("message", {}).get("content", "") or "")
 
 
+async def explain_selection_async(
+    selection: str,
+    context: str = "",
+    vlm_url: str = DEFAULT_VLM_URL,
+    target_language: str = DEFAULT_LANGUAGE,
+    vlm_model: str = DEFAULT_VLM_MODEL,
+    vlm_api_key: str = DEFAULT_VLM_API_KEY,
+) -> str:
+    """Ask the configured OpenAI-compatible LLM/VLM to define a word or explain a selected passage."""
+    sel = selection.strip()[:1200]
+    ctx = context.strip()[:1500]
+    word_count = len(sel.split())
+    lang_clause = (
+        f" Respond in {target_language}."
+        if target_language and target_language.lower() != "original"
+        else ""
+    )
+    if word_count <= 3:
+        instruction = (
+            f"Define the term `{sel}` briefly (1–3 sentences) as used in this context."
+            f"{lang_clause} Be direct and skip filler."
+        )
+    else:
+        instruction = (
+            "Explain the following selected passage or code snippet clearly and concisely "
+            f"(2–4 sentences, or short bullets if helpful) in the context of the book.{lang_clause} "
+            "Be direct and skip filler."
+        )
+    user_msg = f"{instruction}\n\nSelected text:\n{sel}"
+    if ctx and ctx != sel:
+        user_msg += f"\n\nSurrounding context:\n{ctx}"
+
+    endpoint = _chat_completions_url(vlm_url)
+    payload: dict = {
+        "messages": [{"role": "user", "content": user_msg}],
+        "temperature": 0.2,
+        "max_tokens": 512,
+    }
+    if vlm_model and vlm_model.strip():
+        payload["model"] = vlm_model.strip()
+
+    headers: dict[str, str] = {}
+    if vlm_api_key and vlm_api_key.strip():
+        headers["Authorization"] = f"Bearer {vlm_api_key.strip()}"
+
+    try:
+        resp = await _get_http_client().post(endpoint, json=payload, headers=headers)
+        resp.raise_for_status()
+        data = resp.json()
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        detail = str(exc) or type(exc).__name__
+        raise RuntimeError(f"Lookup failed at {endpoint}: {detail}") from exc
+
+    raw_md = str((data.get("choices") or [{}])[0].get("message", {}).get("content", "") or "").strip()
+    if not raw_md:
+        return "<p>No response returned.</p>"
+    return markdown2.markdown(raw_md, extras=["fenced-code-blocks"])
+
+
 def _build_pdf_chapter_groups(doc: pymupdf.Document, section_size: int = 10) -> list[Chapter]:
     """Create per-page PDF entries tagged with their parent Chapter (from TOC) or 10-page Section."""
     num_pages = len(doc)

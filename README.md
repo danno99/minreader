@@ -132,7 +132,10 @@ Then open **http://127.0.0.1:7777**.
 | `←` / `→` | Step highlight & playback to previous / next word |
 | `Shift + ←` / `Shift + →` | Jump to previous / next sentence |
 | `[` / `]` | Jump to previous / next page or chapter |
+| `/` or `Ctrl + K` | Open in-book search across parsed pages/chapters |
+| `F` / `Esc` | Toggle / exit Focus Mode (auto-hides header & controls until mouse moves) |
 | **Click any word** | Jump highlight & playback directly to that word |
+| **Select text** or **`Alt + Click` word** | Local Dictionary / **Explain This** via your configured LLM/VLM |
 
 ---
 

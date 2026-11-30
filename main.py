@@ -22,6 +22,7 @@ from parser import (
     DEFAULT_VLM_MODEL,
     DEFAULT_VLM_URL,
     create_demo_book,
+    explain_selection_async,
     load_cached_book,
     parse_book_bytes,
     parse_pdf_page_async,
@@ -52,6 +53,7 @@ _SETTING_KEYS = (
     "line_height",
     "text_align",
     "para_style",
+    "two_column",
     "continuous_scroll",
     "vlm_url",
     "vlm_model",
@@ -243,6 +245,7 @@ class ReaderState:
     line_height: float = 1.78
     text_align: str = "left"
     para_style: str = "spaced"
+    two_column: bool = False
     continuous_scroll: bool = True
     vlm_url: str = field(default_factory=lambda: DEFAULT_VLM_URL)
     vlm_model: str = field(default_factory=lambda: DEFAULT_VLM_MODEL)
@@ -791,20 +794,24 @@ async def reader_page() -> None:
                 for p in active:
                     chips.append(f'<span class="queue-chip is-active">{p}</span>')
                 if active and queued:
-                    chips.append('<span class="queue-sep">›</span>')
+                    chips.append('<span class="queue-flow">‹‹</span>')
                 max_queued = 5
                 for idx, p in enumerate(queued[:max_queued]):
                     if idx > 0:
-                        chips.append('<span class="queue-sep">›</span>')
-                    chips.append(f'<span class="queue-chip">{p}</span>')
+                        chips.append('<span class="queue-sep">‹</span>')
+                    chips.append(f'<span class="queue-chip q-pos-{idx}">{p}</span>')
                 if len(queued) > max_queued:
                     chips.append(f'<span class="queue-more">+{len(queued) - max_queued}</span>')
+                pct = (parsed / total * 100.0) if total else 0.0
                 strip_html = (
                     '<span class="queue-strip">'
                     '<span class="queue-bracket">[</span>'
                     f'{"".join(chips)}'
                     '<span class="queue-bracket">]</span>'
                     f'<span class="queue-count">{parsed}/{total}</span>'
+                    '<span class="queue-progress-track">'
+                    f'<span class="queue-progress-fill" style="width:{pct:.1f}%"></span>'
+                    "</span>"
                     "</span>"
                 )
                 header_queue_html.set_content(strip_html)
@@ -919,6 +926,7 @@ async def reader_page() -> None:
             state.book = book
             book_title_label.set_text(book.title)
             upload_panel.set_visibility(False)
+            search_input.set_value("")
             refresh_chapter_list()
 
             if book.source_format == "pdf" and not book.chapters[0].is_parsed:
@@ -998,7 +1006,8 @@ async def reader_page() -> None:
             f"{json.dumps(state.max_width)}, "
             f"{state.line_height:.2f}, "
             f"{json.dumps(state.text_align)}, "
-            f"{json.dumps(state.para_style)});"
+            f"{json.dumps(state.para_style)}, "
+            f"{'true' if state.two_column else 'false'});"
         )
 
     def on_font_change(e) -> None:
@@ -1064,6 +1073,124 @@ async def reader_page() -> None:
         _set_active_group(para_btns, val)
         _save_settings(state)
         _apply_typography()
+
+    def set_two_column(enabled: bool) -> None:
+        state.two_column = enabled
+        _set_active_group(layout_btns, "two" if enabled else "single")
+        _save_settings(state)
+        _apply_typography()
+
+    async def _jump_to_search_hit(ch_idx: int, word_id: int) -> None:
+        if state.continuous_scroll:
+            await seek_to_word(word_id, chapter_idx=ch_idx, auto_play=False)
+        else:
+            await render_chapter(ch_idx)
+            await seek_to_word(word_id, chapter_idx=ch_idx, auto_play=False)
+
+    def _highlight_snippet(text: str, query: str) -> str:
+        lo = text.lower()
+        q_lo = query.lower()
+        pos = lo.find(q_lo)
+        if pos < 0:
+            return html.escape(text[:140])
+        start = max(0, pos - 42)
+        end = min(len(text), pos + len(query) + 78)
+        prefix = "…" if start > 0 else ""
+        suffix = "…" if end < len(text) else ""
+        before = html.escape(text[start:pos])
+        match = html.escape(text[pos : pos + len(query)])
+        after = html.escape(text[pos + len(query) : end])
+        return f"{prefix}{before}<mark>{match}</mark>{after}{suffix}"
+
+    def on_search_change(e) -> None:
+        query = (e.value or "").strip()
+        if not query:
+            search_results_container.clear()
+            search_results_container.set_visibility(False)
+            chapter_list_container.set_visibility(True)
+            return
+
+        q_lower = query.lower()
+        hits: list[tuple[int, int, str, str]] = []
+        total_hits = 0
+        max_shown = 50
+        for ch_idx, ch in enumerate(state.book.chapters):
+            if not ch.is_parsed or not ch.sentences:
+                continue
+            for sent in ch.sentences:
+                if q_lower in sent.text.lower():
+                    total_hits += 1
+                    if len(hits) < max_shown:
+                        first_wid = sent.words[0].word_id if sent.words else 0
+                        for w in sent.words:
+                            if q_lower in w.text.lower():
+                                first_wid = w.word_id
+                                break
+                        label = f"{ch.group_title} · {ch.title}" if ch.group_title else ch.title
+                        hits.append((ch_idx, first_wid, label, sent.text))
+
+        chapter_list_container.set_visibility(False)
+        search_results_container.set_visibility(True)
+        search_results_container.clear()
+        with search_results_container:
+            if not hits:
+                ui.label("No matches in parsed pages.").classes("subtle-meta px-2 py-2")
+                return
+            summary = f"{total_hits} match{'es' if total_hits != 1 else ''}"
+            if total_hits > max_shown:
+                summary += f" (showing first {max_shown})"
+            ui.label(summary).classes("subtle-meta px-2 pb-1")
+            for ch_idx, wid, label, sent_text in hits:
+                snippet = _highlight_snippet(sent_text, query)
+                with ui.element("div").classes("search-result-item").on(
+                    "click", lambda _ev, c=ch_idx, w=wid: _jump_to_search_hit(c, w)
+                ):
+                    ui.label(label).classes("search-result-meta")
+                    ui.html(f'<div class="search-result-snippet">{snippet}</div>', sanitize=False)
+
+    def on_open_search(_e) -> None:
+        drawer.open()
+        client.run_javascript("window.kokoroReader.focusSearchInput();")
+
+    lookup_generation = 0
+
+    def on_close_lookup(_e=None) -> None:
+        nonlocal lookup_generation
+        lookup_generation += 1
+        lookup_card.set_visibility(False)
+
+    async def on_lookup_request(e) -> None:
+        nonlocal lookup_generation
+        sel = str(e.args.get("text") or "").strip()
+        ctx = str(e.args.get("context") or "").strip()
+        if not sel:
+            return
+        lookup_generation += 1
+        my_gen = lookup_generation
+        label = sel if len(sel) <= 90 else sel[:87] + "…"
+        lookup_title.set_text(f"“{label}”")
+        lookup_body_html.set_content("")
+        lookup_loading_row.set_visibility(True)
+        lookup_card.set_visibility(True)
+        try:
+            answer_html = await explain_selection_async(
+                sel,
+                context=ctx,
+                vlm_url=state.vlm_url,
+                target_language=state.target_language,
+                vlm_model=state.vlm_model,
+                vlm_api_key=state.vlm_api_key,
+            )
+        except Exception as exc:
+            if my_gen != lookup_generation:
+                return
+            lookup_loading_row.set_visibility(False)
+            lookup_body_html.set_content(f"<p><em>{html.escape(str(exc))}</em></p>")
+            return
+        if my_gen != lookup_generation:
+            return
+        lookup_loading_row.set_visibility(False)
+        lookup_body_html.set_content(answer_html)
 
     async def set_scroll_mode(continuous: bool) -> None:
         if state.continuous_scroll == continuous:
@@ -1175,6 +1302,9 @@ async def reader_page() -> None:
     ui.on("reader-key", on_reader_key)
     ui.on("chapter-visible", on_chapter_visible)
     ui.on("chapter-active", on_chapter_active)
+    ui.on("open-search", on_open_search)
+    ui.on("lookup-request", on_lookup_request)
+    ui.on("close-lookup", on_close_lookup)
 
     # --- Layout: Header, Collapsible Sidebar, Reading Canvas, Floating Controls ---
     with ui.left_drawer(value=False, fixed=True).props("width=320").classes("reader-drawer p-0") as drawer:
@@ -1244,8 +1374,17 @@ async def reader_page() -> None:
                 ).props("dense outlined options-dense").classes("w-full text-xs")
             vlm_panel.set_visibility(False)
 
-            # Roomy, independently scrollable chapters list
+            # In-book search (press / or Ctrl+K)
+            search_input = (
+                ui.input(placeholder="Search book… (/)", on_change=on_search_change)
+                .props("dense outlined clearable debounce=160")
+                .classes("w-full text-xs book-search-input")
+            )
+
+            # Roomy, independently scrollable chapters & search results list
             with ui.element("div").classes("sidebar-scroll w-full"):
+                search_results_container = ui.column().classes("w-full gap-1 pb-6")
+                search_results_container.set_visibility(False)
                 chapter_list_container = ui.column().classes("w-full gap-0.5 pb-6")
 
     with ui.header(elevated=False).classes("reader-header px-4 py-1.5 items-center justify-between no-wrap"):
@@ -1283,6 +1422,7 @@ async def reader_page() -> None:
             lh_btns: dict[str, ui.button] = {}
             align_btns: dict[str, ui.button] = {}
             para_btns: dict[str, ui.button] = {}
+            layout_btns: dict[str, ui.button] = {}
 
             with ui.button("Aa").props("flat dense no-caps").classes(
                 "control-pill px-3 py-1 text-xs font-semibold"
@@ -1359,6 +1499,22 @@ async def reader_page() -> None:
                                         label, on_click=lambda v=val: set_para_style(v)
                                     ).props("flat dense no-caps").classes(cls)
 
+                        # Page layout (Single vs 2-Page Spread on wide screens)
+                        with ui.column().classes("w-full gap-1"):
+                            ui.label("Layout").classes("aa-section-label")
+                            with ui.element("div").classes("control-pill w-full justify-between"):
+                                for label, key, flag in (("Single", "single", False), ("2-Page Spread", "two", True)):
+                                    cls = "mode-btn flex-1 active-mode" if state.two_column == flag else "mode-btn flex-1"
+                                    layout_btns[key] = ui.button(
+                                        label, on_click=lambda f=flag: set_two_column(f)
+                                    ).props("flat dense no-caps").classes(cls)
+
+            # Focus Mode toggle (F key)
+            ui.button(
+                icon="fullscreen",
+                on_click=lambda: client.run_javascript("window.kokoroReader.toggleFocusMode();"),
+            ).props("flat round dense size=sm").tooltip("Focus mode (F)")
+
             # Theme color swatches pill (Light / Sepia / Dark)
             theme_dots: dict[str, ui.button] = {}
             with ui.element("div").classes("control-pill gap-2 px-2.5 py-1.5"):
@@ -1389,6 +1545,17 @@ async def reader_page() -> None:
                 "Next →",
                 on_click=lambda: render_chapter(state.chapter_idx + 1),
             ).props("flat no-caps dense").classes("subtle-meta")
+
+    # Floating Dictionary / "Explain This" card (select text -> Explain, or Alt+Click any word)
+    with ui.column().classes("lookup-card gap-2") as lookup_card:
+        with ui.row().classes("w-full items-start justify-between no-wrap gap-2"):
+            lookup_title = ui.label("").classes("lookup-query flex-1")
+            ui.button(icon="close", on_click=on_close_lookup).props("flat round dense size=xs")
+        with ui.row().classes("items-center gap-2") as lookup_loading_row:
+            ui.spinner(size="xs", color="amber-8")
+            ui.label("Asking model…").classes("subtle-meta")
+        lookup_body_html = ui.html("", sanitize=False).classes("lookup-body")
+    lookup_card.set_visibility(False)
 
     # Minimal floating bottom control bar
     with ui.element("div").classes("floating-bar"):

@@ -256,7 +256,7 @@
       document.documentElement.setAttribute('data-theme', theme);
     },
 
-    applyTypography(fontCss, fontSizePx, maxWidth, lineHeight, textAlign, paraStyle) {
+    applyTypography(fontCss, fontSizePx, maxWidth, lineHeight, textAlign, paraStyle, twoColumn) {
       const root = document.documentElement.style;
       root.setProperty('--reader-font-family', fontCss);
       root.setProperty('--reader-font-size', fontSizePx + 'px');
@@ -266,7 +266,34 @@
       const canvas = document.querySelector('.reader-canvas');
       if (canvas) {
         canvas.classList.toggle('para-indented', paraStyle === 'indented');
+        canvas.classList.toggle('two-column', Boolean(twoColumn));
       }
+    },
+
+    setFocusMode(enabled) {
+      const on = Boolean(enabled);
+      document.documentElement.setAttribute('data-focus', on ? '1' : '0');
+      document.documentElement.classList.remove('focus-peek');
+      if (state.focusPeekTimer) {
+        clearTimeout(state.focusPeekTimer);
+        state.focusPeekTimer = null;
+      }
+      return on;
+    },
+
+    toggleFocusMode() {
+      const currentlyOn = document.documentElement.getAttribute('data-focus') === '1';
+      return this.setFocusMode(!currentlyOn);
+    },
+
+    focusSearchInput() {
+      setTimeout(() => {
+        const inp = document.querySelector('.book-search-input input');
+        if (inp) {
+          inp.focus();
+          inp.select();
+        }
+      }, 80);
     },
 
     async loadLocalFonts(silentOnly) {
@@ -312,10 +339,101 @@
     }, 150);
   }, { passive: true });
 
-  // Delegate clicks on any .reader-word span.
+  // Floating "Explain" pill for text selection lookup.
+  let explainBtn = null;
+  let pendingLookup = null;
+
+  function hideExplainBtn() {
+    if (explainBtn) explainBtn.style.display = 'none';
+    pendingLookup = null;
+  }
+
+  function ensureExplainBtn() {
+    if (explainBtn) return explainBtn;
+    explainBtn = document.createElement('button');
+    explainBtn.type = 'button';
+    explainBtn.className = 'selection-explain-btn';
+    explainBtn.textContent = '✦ Explain';
+    explainBtn.style.display = 'none';
+    explainBtn.addEventListener('mousedown', function(ev) {
+      ev.preventDefault();
+      ev.stopPropagation();
+    });
+    explainBtn.addEventListener('click', function(ev) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      if (pendingLookup && typeof emitEvent === 'function') {
+        emitEvent('lookup-request', pendingLookup);
+      }
+      hideExplainBtn();
+      try { window.getSelection().removeAllRanges(); } catch (e) {}
+    });
+    document.body.appendChild(explainBtn);
+    return explainBtn;
+  }
+
+  function getBlockContext(node) {
+    const el = (node && node.nodeType === 1) ? node : (node ? node.parentElement : null);
+    if (!el) return '';
+    const block = el.closest('p, li, blockquote, pre, h1, h2, h3, h4');
+    return block ? (block.innerText || block.textContent || '').trim() : '';
+  }
+
+  document.addEventListener('mouseup', function(e) {
+    if (explainBtn && explainBtn.contains(e.target)) return;
+    setTimeout(function() {
+      const sel = window.getSelection();
+      const text = sel ? sel.toString().trim() : '';
+      if (!text || sel.rangeCount === 0) {
+        hideExplainBtn();
+        return;
+      }
+      const range = sel.getRangeAt(0);
+      const anchorEl = range.commonAncestorContainer.nodeType === 1
+        ? range.commonAncestorContainer
+        : range.commonAncestorContainer.parentElement;
+      if (!anchorEl || !anchorEl.closest('.reader-canvas')) {
+        hideExplainBtn();
+        return;
+      }
+      const rect = range.getBoundingClientRect();
+      if (!rect || (rect.width === 0 && rect.height === 0)) {
+        hideExplainBtn();
+        return;
+      }
+      pendingLookup = { text: text, context: getBlockContext(anchorEl) };
+      const btn = ensureExplainBtn();
+      btn.style.display = 'inline-flex';
+      const left = Math.max(12, Math.min(window.innerWidth - 110, rect.left + rect.width / 2 - 44));
+      const top = Math.max(60, rect.top - 38);
+      btn.style.left = left + 'px';
+      btn.style.top = top + 'px';
+    }, 10);
+  });
+
+  document.addEventListener('mousedown', function(e) {
+    if (explainBtn && !explainBtn.contains(e.target)) {
+      hideExplainBtn();
+    }
+  });
+
+  window.addEventListener('scroll', hideExplainBtn, { passive: true });
+
+  // Delegate clicks on any .reader-word span (Alt+Click triggers instant word lookup).
   document.addEventListener('click', function(e) {
     const target = e.target.closest('.reader-word');
     if (!target) return;
+    const selText = window.getSelection ? window.getSelection().toString().trim() : '';
+    if (selText) return;
+    if (e.altKey) {
+      e.preventDefault();
+      e.stopPropagation();
+      const word = (target.textContent || '').trim();
+      if (word && typeof emitEvent === 'function') {
+        emitEvent('lookup-request', { text: word, context: getBlockContext(target) });
+      }
+      return;
+    }
     const chIdx = parseInt(target.dataset.chapter, 10);
     const idStr = target.id || '';
     const lastDash = idStr.lastIndexOf('-');
@@ -342,10 +460,59 @@
     });
   }
 
-  // Keyboard shortcuts: Space, ArrowLeft/Right, Shift+ArrowLeft/Right, [ / ].
+  // In Focus Mode, briefly reveal header & controls on mouse movement, then hide again.
+  let lastFocusPeek = 0;
+  window.addEventListener('mousemove', function() {
+    if (document.documentElement.getAttribute('data-focus') !== '1') return;
+    const now = performance.now();
+    if (now - lastFocusPeek < 250 && document.documentElement.classList.contains('focus-peek')) {
+      if (state.focusPeekTimer) clearTimeout(state.focusPeekTimer);
+      state.focusPeekTimer = setTimeout(function() {
+        document.documentElement.classList.remove('focus-peek');
+        state.focusPeekTimer = null;
+      }, 2200);
+      return;
+    }
+    lastFocusPeek = now;
+    document.documentElement.classList.add('focus-peek');
+    if (state.focusPeekTimer) clearTimeout(state.focusPeekTimer);
+    state.focusPeekTimer = setTimeout(function() {
+      document.documentElement.classList.remove('focus-peek');
+      state.focusPeekTimer = null;
+    }, 2200);
+  }, { passive: true });
+
+  // Keyboard shortcuts: Space, ArrowLeft/Right, Shift+ArrowLeft/Right, [ / ], F (focus), / or Ctrl+K (search), Esc.
   document.addEventListener('keydown', function(e) {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+      e.preventDefault();
+      if (typeof emitEvent === 'function') emitEvent('open-search', {});
+      return;
+    }
     const tag = (e.target && e.target.tagName) ? e.target.tagName.toLowerCase() : '';
     if (tag === 'input' || tag === 'textarea' || tag === 'select' || (e.target && e.target.isContentEditable)) {
+      if (e.key === 'Escape' && e.target && typeof e.target.blur === 'function') {
+        e.target.blur();
+      }
+      return;
+    }
+    if (e.key === 'Escape') {
+      hideExplainBtn();
+      if (typeof emitEvent === 'function') emitEvent('close-lookup', {});
+      if (document.documentElement.getAttribute('data-focus') === '1') {
+        e.preventDefault();
+        window.kokoroReader.setFocusMode(false);
+      }
+      return;
+    }
+    if (!e.ctrlKey && !e.metaKey && !e.altKey && (e.key === 'f' || e.key === 'F')) {
+      e.preventDefault();
+      window.kokoroReader.toggleFocusMode();
+      return;
+    }
+    if (!e.ctrlKey && !e.metaKey && !e.altKey && e.key === '/') {
+      e.preventDefault();
+      if (typeof emitEvent === 'function') emitEvent('open-search', {});
       return;
     }
     if (e.code === 'Space') {
