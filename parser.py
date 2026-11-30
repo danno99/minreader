@@ -285,6 +285,8 @@ def _build_chapter_from_markdown(
                 in_fence = False
         elif not in_fence and ln.lstrip().startswith(">>>"):
             fixed_lines.append("\\" + ln.lstrip())
+        elif not in_fence:
+            fixed_lines.append(re.sub(r"(?:\.\s*){4,}", " — ", ln))
         else:
             fixed_lines.append(ln)
     cleaned_md = "\n".join(fixed_lines)
@@ -456,7 +458,7 @@ async def _vlm_parse_page_async(
         "- Use Markdown headings (`#` for chapter titles, `##` for major sections, `###` for subsections) for every heading—never leave headings as plain paragraphs.\n"
         "- Preserve **bold**, *italic*, inline `code` (for commands, filenames, keys, and identifiers), lists, tables, and `>` blockquotes for NOTE/TIP/WARNING callout boxes.\n"
         "- Always wrap code snippets and terminal sessions (including `>>>` Python prompts and `C:\\>` commands) in fenced ``` code blocks.\n"
-        "- Omit running page headers, footers, and standalone page numbers.\n"
+        "- Omit running page headers, footers, standalone page numbers, and Table of Contents dot-leaders (`. . .`).\n"
         f"- {translate_clause}\n"
         "- If the page is blank, output an empty string.\n"
         "- Output ONLY the raw Markdown—no commentary, and do NOT wrap the whole page in a ```markdown fence."
@@ -478,6 +480,7 @@ async def _vlm_parse_page_async(
             }
         ],
         "temperature": 0.1,
+        "frequency_penalty": 0.2,
         "max_tokens": 4096,
     }
     if vlm_model and vlm_model.strip():
