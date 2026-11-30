@@ -386,23 +386,6 @@ html, body {
   box-shadow: 0 0 0 1px var(--highlight-ring);
 }
 
-.floating-status {
-  position: fixed;
-  top: 66px;
-  left: 50%;
-  transform: translateX(-50%);
-  z-index: 2100;
-  width: min(520px, calc(100vw - 2rem));
-  background-color: var(--bg-bar);
-  color: var(--text-primary);
-  border: 1px solid var(--border-subtle);
-  border-radius: 14px;
-  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.24);
-  backdrop-filter: blur(18px);
-  -webkit-backdrop-filter: blur(18px);
-  padding: 0.7rem 1rem;
-}
-
 .floating-bar {
   position: fixed;
   bottom: 1.35rem;
@@ -537,4 +520,76 @@ html, body {
 [data-theme="sepia"] .q-menu .q-item {
   background-color: #fbf5e6 !important;
   color: #3b2f21 !important;
+}
+
+.queue-strip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background-color: var(--bg-pill);
+  border: 1px solid var(--border-subtle);
+  font-size: 0.72rem;
+  font-family: "JetBrains Mono", "Fira Code", ui-monospace, monospace;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+
+.queue-bracket {
+  color: var(--text-secondary);
+  opacity: 0.55;
+  font-weight: 500;
+}
+
+.queue-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+}
+
+.queue-chip.is-active {
+  color: var(--accent);
+  background-color: var(--highlight-bg);
+  border-color: var(--highlight-ring);
+}
+
+.queue-chip.is-active::before {
+  content: "";
+  width: 5px;
+  height: 5px;
+  border-radius: 999px;
+  background-color: var(--accent);
+  animation: queue-pulse 1.2s ease-in-out infinite;
+}
+
+.queue-sep {
+  color: var(--text-secondary);
+  opacity: 0.55;
+  font-size: 0.75rem;
+}
+
+.queue-more {
+  color: var(--text-secondary);
+  opacity: 0.75;
+  font-size: 0.68rem;
+  padding: 0 2px;
+}
+
+.queue-count {
+  color: var(--text-secondary);
+  opacity: 0.72;
+  font-size: 0.68rem;
+  margin-left: 3px;
+}
+
+@keyframes queue-pulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.35; transform: scale(0.75); }
 }

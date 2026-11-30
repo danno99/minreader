@@ -485,7 +485,7 @@ async def reader_page() -> None:
             )
 
     pending_pages: set[int] = set()
-    in_progress_pages: set[int] = set()
+    in_progress_pages: list[int] = []
     active_workers: set[asyncio.Task] = set()
     page_waiters: dict[int, list[asyncio.Future]] = {}
     chapter_buttons: dict[int, tuple[ui.button, str]] = {}
@@ -493,6 +493,9 @@ async def reader_page() -> None:
     active_chapter_btn_idx: int | None = None
     book_generation = 0
     inflight_vlm_count = 0
+
+    def _queue_priority_key(page_idx: int) -> tuple[int, int]:
+        return (abs(page_idx - state.chapter_idx), 0 if page_idx >= state.chapter_idx else 1)
 
     def _set_vlm_busy(delta: int) -> None:
         nonlocal inflight_vlm_count
@@ -540,6 +543,10 @@ async def reader_page() -> None:
         in_progress_pages.clear()
         for p_idx in list(page_waiters.keys()):
             _resolve_waiters(p_idx, asyncio.CancelledError())
+        try:
+            _update_header_status()
+        except Exception:
+            pass
 
     def _cancel_all_work() -> None:
         """Stop playback and cancel all queued/in-flight VLM tasks (httpx.AsyncClient closes sockets natively)."""
@@ -555,19 +562,20 @@ async def reader_page() -> None:
         if state.book is not book or book.source_format != "pdf":
             return
         while len(active_workers) < VLM_PARALLEL and pending_pages:
-            next_page = min(
-                pending_pages,
-                key=lambda p: (abs(p - state.chapter_idx), 0 if p >= state.chapter_idx else 1),
-            )
+            next_page = min(pending_pages, key=_queue_priority_key)
             pending_pages.discard(next_page)
             if not (0 <= next_page < len(book.chapters)) or book.chapters[next_page].is_parsed:
                 _resolve_waiters(next_page)
                 continue
             if next_page in in_progress_pages:
                 continue
-            in_progress_pages.add(next_page)
+            in_progress_pages.append(next_page)
             task = asyncio.create_task(_run_page_worker(book, next_page))
             active_workers.add(task)
+        try:
+            _update_header_status()
+        except Exception:
+            pass
 
     def _schedule_batch(book: Book, start_idx: int) -> list[int]:
         """Enqueue a VLM_PARALLEL-sized batch into the priority queue and pump workers."""
@@ -603,10 +611,6 @@ async def reader_page() -> None:
                         btn.set_text(_chapter_label(book.chapters[page_idx], base_label))
                     except Exception:
                         pass
-                try:
-                    _update_header_status()
-                except Exception:
-                    pass
                 if state.continuous_scroll and 0 <= page_idx < len(book.chapters):
                     inner = _render_chapter_html(book.chapters[page_idx], page_idx)
                     try:
@@ -623,14 +627,20 @@ async def reader_page() -> None:
             logger.warning("Page %d parse failed: %s", page_idx + 1, exc)
         finally:
             _set_vlm_busy(-1)
-            in_progress_pages.discard(page_idx)
+            if page_idx in in_progress_pages:
+                in_progress_pages.remove(page_idx)
             active_workers.discard(asyncio.current_task())
             _resolve_waiters(page_idx, err)
             if state.book is book:
                 _pump_queue(book)
+            else:
+                try:
+                    _update_header_status()
+                except Exception:
+                    pass
 
-    async def _parse_batch(book: Book, start_idx: int, show_status: bool = False) -> None:
-        """Enqueue a VLM_PARALLEL batch and await its completion (optionally with status bar)."""
+    async def _parse_batch(book: Book, start_idx: int) -> None:
+        """Enqueue a VLM_PARALLEL batch and await its completion."""
         targets = _schedule_batch(book, start_idx)
         if not targets:
             return
@@ -647,32 +657,15 @@ async def reader_page() -> None:
         if not futures:
             return
 
-        done_count = 0
-        total = len(futures)
-        if show_status:
-            status_bar.set_visibility(True)
-            status_label.set_text(
-                f"Parsing pages {targets[0] + 1}–{targets[-1] + 1} via vision API..."
-            )
-            status_progress.set_value(0.0)
-
         try:
             for completed in asyncio.as_completed(futures):
                 await completed
                 if my_gen != book_generation:
                     return
-                done_count += 1
-                if show_status:
-                    status_progress.set_value(done_count / total)
-                    status_label.set_text(
-                        f"Parsed {done_count} of {total} pages via vision API..."
-                    )
         finally:
             for f in futures:
                 if not f.done():
                     f.cancel()
-            if show_status and my_gen == book_generation:
-                status_bar.set_visibility(False)
 
     async def render_book_view(target_idx: int = 0) -> None:
         """Render the full continuous-scroll document (or single page when in Page mode)."""
@@ -721,10 +714,10 @@ async def reader_page() -> None:
         ch = state.book.chapters[chapter_idx]
         book_title_label.set_text(state.book.title)
         _set_active_chapter_button(chapter_idx)
+        if pending_pages or in_progress_pages:
+            _update_header_status()
 
         if state.continuous_scroll:
-            if not ch.is_parsed:
-                _cancel_parse_tasks()
             if not preserve_scroll_dom:
                 client.run_javascript(f"window.kokoroReader.scrollToChapter({chapter_idx}, true);")
         elif not ch.is_parsed and state.book.source_format == "pdf":
@@ -732,14 +725,14 @@ async def reader_page() -> None:
                 f'<h1 class="reader-chapter-title">{html.escape(ch.title)}</h1>'
                 f'<p class="reader-placeholder">'
                 f'<span class="minreader-spinner"></span>'
-                f'<span>Parsing {html.escape(ch.title)} via llama.cpp...</span>'
+                f'<span>Parsing {html.escape(ch.title)} via vision API...</span>'
                 f"</p>"
             )
 
         if not ch.is_parsed and state.book.source_format == "pdf":
             progress_label.set_text(f"Parsing {ch.title}...")
             try:
-                await _parse_batch(state.book, chapter_idx, show_status=True)
+                await _parse_batch(state.book, chapter_idx)
             except Exception as exc:
                 logger.exception("PDF batch parse failed")
                 ui.notify(f"Failed to parse {ch.title}: {exc}", type="negative")
@@ -778,16 +771,69 @@ async def reader_page() -> None:
     def _update_header_status(suffix: str = "") -> None:
         total = len(state.book.chapters)
         if state.book.book_id == "demo-book" or total == 0:
+            header_queue_html.set_content("")
+            header_queue_html.set_visibility(False)
             header_status_label.set_text("")
+            header_status_label.set_visibility(False)
+            header_queue_tooltip.set_text("")
+            header_queue_tooltip.set_visibility(False)
             return
         if state.book.source_format == "pdf":
             parsed = sum(1 for c in state.book.chapters if c.is_parsed)
+            active = [p + 1 for p in in_progress_pages]
+            queued = [
+                p + 1
+                for p in sorted(pending_pages, key=_queue_priority_key)
+                if 0 <= p < total and not state.book.chapters[p].is_parsed
+            ]
+            if active or queued:
+                chips: list[str] = []
+                for p in active:
+                    chips.append(f'<span class="queue-chip is-active">{p}</span>')
+                if active and queued:
+                    chips.append('<span class="queue-sep">›</span>')
+                max_queued = 5
+                for idx, p in enumerate(queued[:max_queued]):
+                    if idx > 0:
+                        chips.append('<span class="queue-sep">›</span>')
+                    chips.append(f'<span class="queue-chip">{p}</span>')
+                if len(queued) > max_queued:
+                    chips.append(f'<span class="queue-more">+{len(queued) - max_queued}</span>')
+                strip_html = (
+                    '<span class="queue-strip">'
+                    '<span class="queue-bracket">[</span>'
+                    f'{"".join(chips)}'
+                    '<span class="queue-bracket">]</span>'
+                    f'<span class="queue-count">{parsed}/{total}</span>'
+                    "</span>"
+                )
+                header_queue_html.set_content(strip_html)
+                header_queue_html.set_visibility(True)
+                header_status_label.set_text("")
+                header_status_label.set_visibility(False)
+
+                tip_lines: list[str] = []
+                if active:
+                    tip_lines.append("Processing now: " + ", ".join(f"Page {p}" for p in active))
+                if queued:
+                    tip_lines.append("Up next (order): " + " → ".join(f"Page {p}" for p in queued))
+                tip_lines.append(f"Progress: {parsed}/{total} pages parsed")
+                header_queue_tooltip.set_text("\n".join(tip_lines))
+                header_queue_tooltip.set_visibility(True)
+                return
+
             text = f"{parsed}/{total} parsed"
         else:
             text = f"{total} chapters"
+
+        header_queue_html.set_content("")
+        header_queue_html.set_visibility(False)
+        header_queue_tooltip.set_text("")
+        header_queue_tooltip.set_visibility(False)
         if suffix:
             text = f"{text} · {suffix}"
         header_status_label.set_text(text)
+        header_status_label.set_visibility(True)
 
     def _chapter_label(ch: Chapter, label: str) -> str:
         if state.book.source_format == "pdf":
@@ -878,7 +924,7 @@ async def reader_page() -> None:
             if book.source_format == "pdf" and not book.chapters[0].is_parsed:
                 client.run_javascript("window.scrollTo({ top: 0, behavior: 'auto' });")
                 canvas_html.set_content(_render_book_continuous_html(book) if state.continuous_scroll else "")
-                await _parse_batch(book, 0, show_status=True)
+                await _parse_batch(book, 0)
                 if my_gen != book_generation:
                     return
                 await render_book_view(0)
@@ -1087,6 +1133,8 @@ async def reader_page() -> None:
             state.word_id = 0
             update_progress_label()
             _set_active_chapter_button(ch_idx)
+            if pending_pages:
+                _update_header_status()
             client.run_javascript("window.kokoroReader.scrollSidebarToActive();")
 
     async def on_reader_key(e) -> None:
@@ -1205,11 +1253,16 @@ async def reader_page() -> None:
             ui.button(icon="menu", on_click=drawer.toggle).props("flat round dense size=sm").tooltip("Library & Chapters")
             ui.label("minReader").classes("brand-badge hidden sm:inline-block")
             book_title_label = ui.label(state.book.title).classes(
-                "text-sm font-medium truncate max-w-[160px] sm:max-w-xs md:max-w-md opacity-90"
+                "text-sm font-medium truncate max-w-[120px] sm:max-w-[200px] md:max-w-xs opacity-90"
             )
-            header_spinner = ui.spinner(size="xs", color="amber-8")
-            header_spinner.set_visibility(False)
-            header_status_label = ui.label("").classes("subtle-meta hidden md:inline-block")
+            with ui.row().classes("items-center gap-1.5 no-wrap min-w-0 cursor-default"):
+                header_spinner = ui.spinner(size="xs", color="amber-8")
+                header_spinner.set_visibility(False)
+                header_queue_html = ui.html("", sanitize=False)
+                header_queue_html.set_visibility(False)
+                header_status_label = ui.label("").classes("subtle-meta truncate whitespace-nowrap")
+                header_queue_tooltip = ui.tooltip("").classes("text-xs whitespace-pre-line")
+                header_queue_tooltip.set_visibility(False)
 
         with ui.row().classes("items-center gap-2.5 no-wrap"):
             # View mode segmented pill (Scroll | Page)
@@ -1325,11 +1378,6 @@ async def reader_page() -> None:
                     theme_dots[t_name] = dot
 
     with ui.column().classes("w-full items-center"):
-        with ui.column().classes("floating-status gap-1.5") as status_bar:
-            status_label = ui.label("").classes("text-xs font-medium")
-            status_progress = ui.linear_progress(value=0.0, show_value=False).props("color=amber-8 rounded")
-        status_bar.set_visibility(False)
-
         canvas_html = ui.html("", sanitize=False).classes("reader-canvas w-full")
 
         with ui.row().classes("w-full max-w-2xl px-6 pb-28 justify-between items-center"):

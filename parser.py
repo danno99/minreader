@@ -478,7 +478,7 @@ async def _vlm_parse_page_async(
             }
         ],
         "temperature": 0.1,
-        "max_tokens": 16384,
+        "max_tokens": 4096,
     }
     if vlm_model and vlm_model.strip():
         payload["model"] = vlm_model.strip()
@@ -494,8 +494,9 @@ async def _vlm_parse_page_async(
     except asyncio.CancelledError:
         raise
     except Exception as exc:
+        detail = str(exc) or type(exc).__name__
         raise RuntimeError(
-            f"Vision API request failed at {endpoint}: {exc}"
+            f"Vision API request failed at {endpoint}: {detail}"
         ) from exc
 
     return str((data.get("choices") or [{}])[0].get("message", {}).get("content", "") or "")
