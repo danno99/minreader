@@ -30,8 +30,8 @@ A minimal, distraction-free, 100% Python **PDF & EPUB read-along web application
 ### Option 1: Using `uv` (Recommended)
 
 ```bash
-git clone https://github.com/<your-username>/minreader.git
-cd minreader
+git clone https://github.com/danno99/minReader.git
+cd minReader
 
 uv venv --python 3.12
 uv pip install -r pyproject.toml
@@ -40,8 +40,8 @@ uv pip install -r pyproject.toml
 ### Option 2: Using `pip`
 
 ```bash
-git clone https://github.com/<your-username>/minreader.git
-cd minreader
+git clone https://github.com/danno99/minReader.git
+cd minReader
 
 python3.12 -m venv .venv
 source .venv/bin/activate
