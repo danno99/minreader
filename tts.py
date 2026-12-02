@@ -56,6 +56,16 @@ _PUNCT_PAUSE_WEIGHTS = {
 }
 _STRIP_PUNCT_RE = re.compile(r"^[^\w]+|[^\w]+$")
 _SPACED_DASH_RE = re.compile(r"\s+--?\s+")
+_EMPTY_PARENS_RE = re.compile(r"(?<=\w)\(\)")
+_DOTTED_IDENT_RE = re.compile(r"(?<=[A-Za-z_])\.(?=[A-Za-z_])")
+
+
+def _prepare_spoken_text(text: str) -> str:
+    """Normalize punctuation for natural Kokoro prosody without altering displayed text."""
+    out = _SPACED_DASH_RE.sub(" — ", text)
+    out = _EMPTY_PARENS_RE.sub("", out)
+    out = _DOTTED_IDENT_RE.sub(" dot ", out)
+    return out
 
 
 @dataclass(slots=True)
@@ -277,7 +287,8 @@ class KokoroTTSEngine:
         speed: float = 1.0,
     ) -> SynthesizedSentence:
         """Synthesize a single sentence (or return from LRU cache)."""
-        key = make_cache_key(book_id, chapter_id, sentence.sentence_id, voice, speed, sentence.text)
+        spoken_text = _prepare_spoken_text(sentence.text)
+        key = make_cache_key(book_id, chapter_id, sentence.sentence_id, voice, speed, spoken_text)
         cached = self.get_cached(key)
         if cached is not None:
             return cached
@@ -290,7 +301,6 @@ class KokoroTTSEngine:
                 return cached
 
             voice_arg: str | np.ndarray = self._custom_voices.get(voice, voice)
-            spoken_text = _SPACED_DASH_RE.sub(" — ", sentence.text)
             spoken_timings: list = []
             try:
                 if not any(ch.isalnum() for ch in spoken_text):
@@ -351,7 +361,7 @@ class KokoroTTSEngine:
         speed: float = 1.0,
     ) -> SynthesizedSentence:
         """Async wrapper around synthesize_sentence."""
-        key = make_cache_key(book_id, chapter_id, sentence.sentence_id, voice, speed, sentence.text)
+        key = make_cache_key(book_id, chapter_id, sentence.sentence_id, voice, speed, _prepare_spoken_text(sentence.text))
         cached = self.get_cached(key)
         if cached is not None:
             return cached
@@ -375,7 +385,7 @@ class KokoroTTSEngine:
         speed: float = 1.0,
     ) -> None:
         """Schedule background synthesis for the next sentence if not already cached."""
-        key = make_cache_key(book_id, chapter_id, sentence.sentence_id, voice, speed, sentence.text)
+        key = make_cache_key(book_id, chapter_id, sentence.sentence_id, voice, speed, _prepare_spoken_text(sentence.text))
         if self.get_cached(key) is not None:
             return
         with self._cache_lock:

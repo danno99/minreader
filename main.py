@@ -72,6 +72,7 @@ _SETTING_KEYS = (
     "vlm_model",
     "vlm_api_key",
     "target_language",
+    "background_parse",
     "hardcover_token",
     "hardcover_auto_sync",
 )
@@ -266,6 +267,7 @@ class ReaderState:
     vlm_model: str = field(default_factory=lambda: DEFAULT_VLM_MODEL)
     vlm_api_key: str = field(default_factory=lambda: DEFAULT_VLM_API_KEY)
     target_language: str = DEFAULT_LANGUAGE
+    background_parse: bool = False
     hardcover_token: str = field(default_factory=lambda: DEFAULT_HARDCOVER_TOKEN)
     hardcover_auto_sync: bool = True
     hardcover_book: HardcoverBook | None = None
@@ -340,6 +342,15 @@ async def reader_page() -> None:
         if not ch:
             return
         next_idx = state.sentence_idx + 1
+        # Proactively parse the next PDF page when nearing the end of the current page.
+        if (
+            state.book.source_format == "pdf"
+            and len(ch.sentences) - state.sentence_idx <= 3
+            and state.chapter_idx + 1 < len(state.book.chapters)
+            and not state.book.chapters[state.chapter_idx + 1].is_parsed
+        ):
+            _schedule_batch(state.book, state.chapter_idx + 1)
+
         if next_idx < len(ch.sentences):
             tts_engine.prefetch_sentence(
                 state.book.book_id,
@@ -530,6 +541,7 @@ async def reader_page() -> None:
     active_chapter_btn_idx: int | None = None
     book_generation = 0
     inflight_vlm_count = 0
+    lookup_inflight = 0
 
     def _queue_priority_key(page_idx: int) -> tuple[int, int]:
         return (abs(page_idx - state.chapter_idx), 0 if page_idx >= state.chapter_idx else 1)
@@ -598,7 +610,7 @@ async def reader_page() -> None:
         """Fill free VLM_PARALLEL slots with whichever queued pages are closest to state.chapter_idx."""
         if state.book is not book or book.source_format != "pdf":
             return
-        while len(active_workers) < VLM_PARALLEL and pending_pages:
+        while lookup_inflight == 0 and len(active_workers) < VLM_PARALLEL and pending_pages:
             next_page = min(pending_pages, key=_queue_priority_key)
             pending_pages.discard(next_page)
             if not (0 <= next_page < len(book.chapters)) or book.chapters[next_page].is_parsed:
@@ -627,6 +639,15 @@ async def reader_page() -> None:
                 pending_pages.add(i)
         _pump_queue(book)
         return targets
+
+    def _enqueue_full_book(book: Book) -> None:
+        """Enqueue all unparsed PDF pages into the priority queue and pump workers."""
+        if book.source_format != "pdf":
+            return
+        for i, ch in enumerate(book.chapters):
+            if not ch.is_parsed and i not in in_progress_pages:
+                pending_pages.add(i)
+        _pump_queue(book)
 
     async def _run_page_worker(book: Book, page_idx: int) -> None:
         _set_vlm_busy(1)
@@ -708,6 +729,8 @@ async def reader_page() -> None:
         """Render the full continuous-scroll document (or single page when in Page mode)."""
         if not state.continuous_scroll:
             await render_chapter(target_idx)
+            if state.book.source_format == "pdf" and state.background_parse:
+                _enqueue_full_book(state.book)
             return
 
         if not (0 <= target_idx < len(state.book.chapters)):
@@ -733,22 +756,30 @@ async def reader_page() -> None:
             client.run_javascript("window.scrollTo({ top: 0, behavior: 'auto' });")
 
         if state.book.source_format == "pdf":
-            _schedule_batch(state.book, target_idx)
+            if state.background_parse:
+                _enqueue_full_book(state.book)
+            else:
+                _schedule_batch(state.book, target_idx)
 
-    async def render_chapter(chapter_idx: int, preserve_scroll_dom: bool = False) -> None:
+    async def render_chapter(
+        chapter_idx: int,
+        preserve_scroll_dom: bool = False,
+        seamless: bool = False,
+    ) -> None:
         if not (0 <= chapter_idx < len(state.book.chapters)):
             return
+        ch = state.book.chapters[chapter_idx]
         state.chapter_idx = chapter_idx
         state.sentence_idx = 0
         state.word_id = 0
-        state.is_playing = False
         state.loaded_synth = None
         state.synth_generation += 1
         gen = state.synth_generation
-        update_play_button()
-        client.run_javascript("window.kokoroReader.stop();")
+        if not (seamless and ch.is_parsed):
+            state.is_playing = False
+            update_play_button()
+            client.run_javascript("window.kokoroReader.stop();")
 
-        ch = state.book.chapters[chapter_idx]
         book_title_label.set_text(state.book.title)
         _set_active_chapter_button(chapter_idx)
         if pending_pages or in_progress_pages:
@@ -794,16 +825,24 @@ async def reader_page() -> None:
 
     def update_page_nav() -> None:
         if state.continuous_scroll:
-            prev_page_btn.set_visibility(False)
-            next_page_btn.set_visibility(False)
+            prev_page_zone.set_visibility(False)
+            next_page_zone.set_visibility(False)
             return
         total = len(state.book.chapters)
-        prev_page_btn.set_visibility(state.chapter_idx > 0)
-        next_page_btn.set_visibility(state.chapter_idx + 1 < total)
-        if state.chapter_idx > 0:
-            prev_page_btn.set_text(f"← {state.book.chapters[state.chapter_idx - 1].title}")
-        if state.chapter_idx + 1 < total:
-            next_page_btn.set_text(f"{state.book.chapters[state.chapter_idx + 1].title} →")
+        has_prev = state.chapter_idx > 0
+        has_next = state.chapter_idx + 1 < total
+        prev_page_zone.set_visibility(True)
+        next_page_zone.set_visibility(True)
+        if has_prev:
+            prev_page_zone.classes(remove="is-disabled")
+            prev_page_zone.props(f"title={json.dumps(state.book.chapters[state.chapter_idx - 1].title + ' ([)')}")
+        else:
+            prev_page_zone.classes(add="is-disabled")
+        if has_next:
+            next_page_zone.classes(remove="is-disabled")
+            next_page_zone.props(f"title={json.dumps(state.book.chapters[state.chapter_idx + 1].title + ' (])')}")
+        else:
+            next_page_zone.classes(add="is-disabled")
 
     def _update_header_status(suffix: str = "") -> None:
         total = len(state.book.chapters)
@@ -857,7 +896,9 @@ async def reader_page() -> None:
                 if active:
                     tip_lines.append("Processing now: " + ", ".join(f"Page {p}" for p in active))
                 if queued:
-                    tip_lines.append("Up next (order): " + " → ".join(f"Page {p}" for p in queued))
+                    tip_shown = " → ".join(f"Page {p}" for p in queued[:20])
+                    tip_extra = f" (+{len(queued) - 20} more)" if len(queued) > 20 else ""
+                    tip_lines.append(f"Up next (order): {tip_shown}{tip_extra}")
                 tip_lines.append(f"Progress: {parsed}/{total} pages parsed")
                 header_queue_tooltip.set_text("\n".join(tip_lines))
                 header_queue_tooltip.set_visibility(True)
@@ -1202,7 +1243,7 @@ async def reader_page() -> None:
         lookup_card.set_visibility(False)
 
     async def on_lookup_request(e) -> None:
-        nonlocal lookup_generation
+        nonlocal lookup_generation, lookup_inflight
         sel = str(e.args.get("text") or "").strip()
         ctx = str(e.args.get("context") or "").strip()
         if not sel:
@@ -1214,6 +1255,7 @@ async def reader_page() -> None:
         lookup_body_html.set_content("")
         lookup_loading_row.set_visibility(True)
         lookup_card.set_visibility(True)
+        lookup_inflight += 1
         try:
             answer_html = await explain_selection_async(
                 sel,
@@ -1229,6 +1271,10 @@ async def reader_page() -> None:
             lookup_loading_row.set_visibility(False)
             lookup_body_html.set_content(f"<p><em>{html.escape(str(exc))}</em></p>")
             return
+        finally:
+            lookup_inflight = max(0, lookup_inflight - 1)
+            if lookup_inflight == 0:
+                _pump_queue(state.book)
         if my_gen != lookup_generation:
             return
         lookup_loading_row.set_visibility(False)
@@ -1502,7 +1548,7 @@ async def reader_page() -> None:
         elif state.chapter_idx + 1 < len(state.book.chapters):
             next_ch_idx = state.chapter_idx + 1
             while next_ch_idx < len(state.book.chapters):
-                await render_chapter(next_ch_idx, preserve_scroll_dom=True)
+                await render_chapter(next_ch_idx, preserve_scroll_dom=True, seamless=True)
                 if state.chapter_idx != next_ch_idx:
                     return
                 next_ch = state.book.chapters[next_ch_idx]
@@ -1661,6 +1707,22 @@ async def reader_page() -> None:
                     on_change=on_language_change,
                 ).props("dense outlined options-dense").classes("w-full text-xs")
 
+                def _on_bg_parse_change(e) -> None:
+                    state.background_parse = bool(e.value)
+                    _save_settings(state)
+                    if state.book.source_format == "pdf":
+                        if state.background_parse:
+                            _enqueue_full_book(state.book)
+                        else:
+                            pending_pages.clear()
+                            _update_header_status()
+
+                ui.switch(
+                    "Background-parse full book",
+                    value=state.background_parse,
+                    on_change=_on_bg_parse_change,
+                ).props("dense size=xs color=amber-8").classes("text-xs opacity-85")
+
                 ui.separator().classes("my-1 opacity-20")
                 ui.label("Hardcover.app").classes("aa-section-label m-0")
 
@@ -1774,13 +1836,13 @@ async def reader_page() -> None:
                         with ui.row().classes("w-full items-center justify-between"):
                             ui.label("Size").classes("aa-section-label m-0")
                             with ui.element("div").classes("control-pill gap-1"):
-                                ui.button("A-", on_click=lambda: adjust_font_size(-2)).props(
+                                ui.button("A-", on_click=lambda: adjust_font_size(-1)).props(
                                     "flat dense no-caps"
                                 ).classes("mode-btn")
                                 font_size_label = ui.label(f"{state.font_size}px").classes(
                                     "subtle-meta px-1.5 font-medium"
                                 )
-                                ui.button("A+", on_click=lambda: adjust_font_size(2)).props(
+                                ui.button("A+", on_click=lambda: adjust_font_size(1)).props(
                                     "flat dense no-caps"
                                 ).classes("mode-btn")
 
@@ -1867,18 +1929,23 @@ async def reader_page() -> None:
                     )
                     theme_dots[t_name] = dot
 
-    with ui.column().classes("w-full items-center"):
-        canvas_html = ui.html("", sanitize=False).classes("reader-canvas w-full")
+    with ui.element("div").classes("reader-stage"):
+        with ui.element("div").classes("page-nav-zone").props('title="Previous ([)"').on(
+            "click", lambda: render_chapter(state.chapter_idx - 1) if state.chapter_idx > 0 else None
+        ) as prev_page_zone:
+            ui.icon("arrow_left", size="2rem").classes("page-nav-triangle")
 
-        with ui.row().classes("w-full max-w-2xl px-6 pb-28 justify-between items-center"):
-            prev_page_btn = ui.button(
-                "← Previous",
-                on_click=lambda: render_chapter(state.chapter_idx - 1),
-            ).props("flat no-caps dense").classes("subtle-meta")
-            next_page_btn = ui.button(
-                "Next →",
-                on_click=lambda: render_chapter(state.chapter_idx + 1),
-            ).props("flat no-caps dense").classes("subtle-meta")
+        canvas_html = ui.html("", sanitize=False).classes("reader-canvas")
+
+        with ui.element("div").classes("page-nav-zone").props('title="Next (])"').on(
+            "click",
+            lambda: render_chapter(state.chapter_idx + 1)
+            if state.chapter_idx + 1 < len(state.book.chapters)
+            else None,
+        ) as next_page_zone:
+            ui.icon("arrow_right", size="2rem").classes("page-nav-triangle")
+    prev_page_zone.set_visibility(False)
+    next_page_zone.set_visibility(False)
 
     # Floating Dictionary / "Explain This" card (select text -> Explain, or Alt+Click any word)
     with ui.column().classes("lookup-card gap-2") as lookup_card:

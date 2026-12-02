@@ -135,15 +135,15 @@ html, body {
 }
 
 .reader-canvas {
-  max-width: var(--reader-max-width, 68ch);
+  max-width: min(100%, var(--reader-max-width, 68ch));
   margin: 0 auto;
-  padding: 3rem 1.75rem 8.5rem 1.75rem;
+  padding: clamp(1.75rem, 4vh, 3.25rem) clamp(1rem, 3cqi, 2.5rem) 8.5rem;
   line-height: var(--reader-line-height, 1.78);
   text-align: var(--reader-text-align, left);
   font-size: var(--reader-font-size, 19px);
   font-family: var(--reader-font-family, Georgia, "Times New Roman", serif);
   color: var(--text-primary);
-  transition: max-width 180ms ease, line-height 150ms ease;
+  transition: max-width 180ms ease, flex-basis 180ms ease, line-height 150ms ease;
 }
 
 .reader-canvas.para-indented .reader-paragraph,
@@ -684,31 +684,29 @@ html, body {
   pointer-events: none !important;
 }
 
-/* 2-Page Spread layout on wide screens */
-@media (min-width: 1024px) {
-  .reader-canvas.two-column {
-    max-width: min(92vw, 128ch) !important;
-  }
+/* Fluid 2-Page Spread (automatically collapses to 1 column when space is narrow) */
+.reader-canvas.two-column {
+  max-width: min(92cqi, calc(2 * var(--reader-max-width, 68ch))) !important;
+}
 
-  .reader-canvas.two-column > .reader-section,
-  .reader-canvas.two-column:not(:has(> .reader-section)) {
-    column-count: 2;
-    column-gap: 4.25rem;
-    column-rule: 1px solid var(--border-subtle);
-  }
+.reader-canvas.two-column > .reader-section,
+.reader-canvas.two-column:not(:has(> .reader-section)) {
+  columns: 2 34ch;
+  column-gap: clamp(2rem, 5cqi, 5rem);
+  column-rule: 1px solid var(--border-subtle);
+}
 
-  .reader-canvas.two-column h1.reader-chapter-title {
-    column-span: all;
-  }
+.reader-canvas.two-column h1.reader-chapter-title {
+  column-span: all;
+}
 
-  .reader-canvas.two-column pre,
-  .reader-canvas.two-column .codehilite,
-  .reader-canvas.two-column figure,
-  .reader-canvas.two-column blockquote,
-  .reader-canvas.two-column table {
-    break-inside: avoid;
-    page-break-inside: avoid;
-  }
+.reader-canvas.two-column pre,
+.reader-canvas.two-column .codehilite,
+.reader-canvas.two-column figure,
+.reader-canvas.two-column blockquote,
+.reader-canvas.two-column table {
+  break-inside: avoid;
+  page-break-inside: avoid;
 }
 
 /* Sidebar In-Book Search */
@@ -831,4 +829,68 @@ html, body {
 .lookup-body ol {
   margin: 0.35em 0 0.55em 1.2em;
   padding: 0;
+}
+
+/* Unified reader stage + full-height clickable/touchable left/right Page-mode zones */
+.reader-stage {
+  container-type: inline-size;
+  display: flex;
+  align-items: stretch;
+  justify-content: center;
+  width: 100%;
+  min-height: calc(100vh - 54px);
+}
+
+.reader-stage > .reader-canvas {
+  flex: 0 1 min(100cqi, var(--reader-max-width, 68ch));
+  min-width: 0;
+  width: 100%;
+  margin: 0;
+}
+
+.reader-stage > .reader-canvas.two-column {
+  flex-basis: min(92cqi, calc(2 * var(--reader-max-width, 68ch)));
+}
+
+.page-nav-zone {
+  flex: 1 0 clamp(2.5rem, 4cqi, 6rem);
+  display: flex;
+  justify-content: center;
+  align-items: flex-start;
+  cursor: pointer;
+  user-select: none;
+  -webkit-tap-highlight-color: transparent;
+  transition: background-color 160ms ease;
+}
+
+.page-nav-zone:hover {
+  background-color: rgba(128, 128, 128, 0.04);
+}
+
+.page-nav-zone.is-disabled {
+  visibility: hidden;
+  pointer-events: none;
+}
+
+.page-nav-triangle {
+  position: sticky;
+  top: 50vh;
+  transform: translateY(-50%);
+  color: var(--text-secondary);
+  opacity: 0.35;
+  transition: opacity 160ms ease, color 160ms ease, transform 160ms ease;
+}
+
+.page-nav-zone:hover .page-nav-triangle {
+  opacity: 1;
+  color: var(--accent);
+  transform: translateY(-50%) scale(1.18);
+}
+
+[data-focus="1"]:not(.focus-peek) .page-nav-triangle {
+  opacity: 0.12;
+}
+
+[data-focus="1"]:not(.focus-peek) .page-nav-zone:hover .page-nav-triangle {
+  opacity: 0.95;
 }
