@@ -228,6 +228,10 @@ async def fetch_user_book_state_async(token: str, hc_book: HardcoverBook) -> Har
     me = me_list[0] if isinstance(me_list, list) and me_list else (me_list if isinstance(me_list, dict) else {})
     ubs = (me or {}).get("user_books") or []
     if not ubs:
+        hc_book.user_book_id = None
+        hc_book.read_id = None
+        hc_book.status_id = None
+        hc_book.progress_pages = None
         return hc_book
     ub = ubs[0]
     hc_book.user_book_id = int(ub["id"])
@@ -239,6 +243,9 @@ async def fetch_user_book_state_async(token: str, hc_book: HardcoverBook) -> Har
         r = reads[0]
         hc_book.read_id = int(r["id"])
         hc_book.progress_pages = int(r["progress_pages"]) if r.get("progress_pages") is not None else None
+    else:
+        hc_book.read_id = None
+        hc_book.progress_pages = None
     return hc_book
 
 
@@ -269,9 +276,10 @@ async def sync_progress_async(
     current_idx: int,
     total_chapters: int,
     mark_finished: bool = False,
+    force_refresh: bool = False,
 ) -> tuple[HardcoverBook, int, int]:
     """Sync reading progress to Hardcover (creates/updates user_book and user_book_read)."""
-    if hc_book.user_book_id is None or hc_book.read_id is None:
+    if force_refresh or hc_book.user_book_id is None or hc_book.read_id is None:
         hc_book = await fetch_user_book_state_async(token, hc_book)
     hc_page, pct = map_progress_to_hc_page(current_idx, total_chapters, hc_book.pages)
     if mark_finished:
@@ -283,7 +291,7 @@ async def sync_progress_async(
     today = datetime.date.today().isoformat()
 
     # Ensure user_book exists and has the right status.
-    if hc_book.user_book_id is None or hc_book.status_id != target_status:
+    if hc_book.user_book_id is None:
         ins_ub = """
         mutation InsertUserBook($bookId: Int!, $statusId: Int!, $editionId: Int) {
           insert_user_book(
@@ -313,6 +321,35 @@ async def sync_progress_async(
         if ub_res.get("id"):
             hc_book.user_book_id = int(ub_res["id"])
         hc_book.status_id = target_status
+        hc_book = await fetch_user_book_state_async(token, hc_book)
+    elif hc_book.status_id != target_status:
+        upd_ub = """
+        mutation UpdateUserBook($id: Int!, $statusId: Int!) {
+          update_user_book(
+            id: $id
+            object: {
+              status_id: $statusId
+            }
+          ) {
+            id
+            error
+          }
+        }
+        """
+        res = await _gql(
+            token,
+            upd_ub,
+            {
+                "id": hc_book.user_book_id,
+                "statusId": target_status,
+            },
+        )
+        ub_res = res.get("update_user_book") or {}
+        if ub_res.get("error"):
+            raise RuntimeError(f"Hardcover: {ub_res['error']}")
+        hc_book.status_id = target_status
+        # Re-fetch active read_id because changing status on Hardcover can create a new user_book_read.
+        hc_book = await fetch_user_book_state_async(token, hc_book)
 
     if hc_book.user_book_id is None:
         raise RuntimeError("Hardcover did not return a user_book ID.")

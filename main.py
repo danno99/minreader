@@ -1339,6 +1339,7 @@ async def reader_page() -> None:
                 state.chapter_idx,
                 len(state.book.chapters),
                 mark_finished=mark_finished,
+                force_refresh=True,
             )
             state.hardcover_book = updated
             save_hardcover_link(state.book.book_id, updated)
@@ -1391,7 +1392,10 @@ async def reader_page() -> None:
                     meta_parts.append(f"{hc_book.pages} pages")
                 if meta_parts:
                     ui.label(" · ".join(meta_parts)).classes("subtle-meta")
-                if hc_book.progress_pages:
+                is_finished = hc_book.status_id == 3
+                if is_finished:
+                    ui.label("Status: Finished on Hardcover").classes("subtle-meta")
+                elif hc_book.progress_pages:
                     total_s = f" / {hc_book.pages}" if hc_book.pages else ""
                     ui.label(f"Saved on Hardcover: p.{hc_book.progress_pages}{total_s}").classes("subtle-meta")
 
@@ -1399,9 +1403,14 @@ async def reader_page() -> None:
                     ui.button(
                         "Sync Now", icon="sync", on_click=lambda: _sync_hc_now(False)
                     ).props("unelevated dense no-caps size=sm color=amber-8").classes("flex-1 text-xs")
-                    ui.button(
-                        "Finished", icon="check", on_click=lambda: _sync_hc_now(True)
-                    ).props("flat dense no-caps size=sm").classes("control-pill px-2.5 text-xs")
+                    if is_finished:
+                        ui.button(
+                            "Resume", icon="undo", on_click=lambda: _sync_hc_now(False)
+                        ).props("flat dense no-caps size=sm").classes("control-pill px-2.5 text-xs")
+                    else:
+                        ui.button(
+                            "Finished", icon="check", on_click=lambda: _sync_hc_now(True)
+                        ).props("flat dense no-caps size=sm").classes("control-pill px-2.5 text-xs")
 
                 if hc_book.progress_pages:
                     ui.button(
