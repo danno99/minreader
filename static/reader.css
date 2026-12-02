@@ -462,9 +462,9 @@ html, body {
   background-color: var(--hover-bg);
 }
 
-.compact-upload .q-uploader__list {
-  min-height: 44px !important;
-  padding: 6px !important;
+.compact-upload .q-uploader__list,
+.compact-upload .q-uploader__subtitle {
+  display: none !important;
 }
 
 .subtle-meta {

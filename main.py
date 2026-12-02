@@ -961,6 +961,7 @@ async def reader_page() -> None:
             state.hardcover_book = load_hardcover_link(book.book_id)
             book_title_label.set_text(book.title)
             upload_panel.set_visibility(False)
+            uploader.reset()
             search_input.set_value("")
             refresh_chapter_list()
             _update_hc_visibility()
@@ -1190,7 +1191,7 @@ async def reader_page() -> None:
                     ui.html(f'<div class="search-result-snippet">{snippet}</div>', sanitize=False)
 
     def on_open_search(_e) -> None:
-        drawer.open()
+        drawer.show()
         client.run_javascript("window.kokoroReader.focusSearchInput();")
 
     lookup_generation = 0
@@ -1612,11 +1613,11 @@ async def reader_page() -> None:
 
             # Collapsible Open Book dropzone (hidden once a book is loaded, or toggled via Open)
             with ui.column().classes("sidebar-card w-full gap-1.5") as upload_panel:
-                ui.upload(
+                uploader = ui.upload(
                     label="Drop PDF or EPUB here",
                     auto_upload=True,
                     on_upload=handle_upload,
-                ).props('accept=".pdf,.epub" flat bordered').classes("w-full compact-upload")
+                ).props('accept=".pdf,.epub" flat bordered hide-upload-btn').classes("w-full compact-upload")
 
             def _on_vlm_url_change(e) -> None:
                 state.vlm_url = (e.value or "").strip() or DEFAULT_VLM_URL
