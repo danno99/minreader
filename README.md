@@ -13,7 +13,8 @@ A minimal, distraction-free, 100% Python **PDF & EPUB read-along web application
 - **Fast Startup + Live Priority Queue:** Parses pages in parallel (`MINREADER_VLM_PARALLEL`, default `2`) using a priority queue centered on your current reading position, with a live header queue indicator (`[ ● 5  ● 6 ‹‹ 7 ‹ 8 ]`) that dynamically re-orders as you navigate without cancelling in-flight work.
 - **Local Dictionary & "Explain This":** Double-click any word (or drag-select any phrase/code snippet → `✦ Explain`) for an instant context-aware definition or plain-English explanation from your already-running local `llama-server` / vision API.
 - **In-Book Search:** Press `/` or `Ctrl+K` (or use the sidebar search box) to search across all parsed pages/chapters with highlighted snippets and instant jump-to-match.
-- **SHA-256 Parsed-Book Caching:** Caches each book in `~/.cache/minreader/books/{sha256}/` (`original.json`, `{lang}.json`, and `media/`) so reopening, switching languages, or deleting a book's cache is instant—with **no duplicated book files**, **no audio disk cache**, and **no reading-position persistence**.
+- **Hardcover.app Sync (Optional):** Paste your personal API token from `hardcover.app/settings` (or set `MINREADER_HARDCOVER_TOKEN`) to auto-link books on open, auto-resume to your saved Hardcover page, and sync progress (`Currently Reading` / page % / `Finished`) when you pause TTS, finish a page/chapter, or click **Sync Now** (zero API calls while scrolling).
+- **SHA-256 Parsed-Book Caching:** Caches each book in `~/.cache/minreader/books/{sha256}/` (`original.json`, `{lang}.json`, optional `hardcover.json`, and `media/`) so reopening, switching languages, or deleting a book's cache is instant—with **no duplicated book files**, **no audio disk cache**, and **no local reading-position persistence**.
 - **Custom Voices:** Supports all 54 built-in Kokoro voices plus custom `.npy` voice style embeddings dropped into `~/.cache/minreader/voices/`.
 - **Clean Reading UI:** Built with NiceGUI; includes **Continuous Scroll** (default) or **Page** view, **Focus Mode** (`F`), **Dark** (default), **Light**, and **Sepia** themes, an **`Aa` Typography & Layout popover** (curated + local system fonts, size, column width, line spacing, alignment, book-indent paragraphs, and **2-Page Spread** on wide screens), and `0.75x`–`2.0x` playback speeds.
 
@@ -97,6 +98,7 @@ Then open **http://127.0.0.1:7777** in your browser.
 | — | `MINREADER_MODELS_DIR` | `~/.cache/minreader/models` | Directory for Kokoro-ONNX weights |
 | — | `MINREADER_SETTINGS_PATH` | `~/.cache/minreader/settings.json` | Persisted UI & playback preferences |
 | — | `MINREADER_VLM_PARALLEL` | `2` | Max concurrent PDF page requests to `llama-server` |
+| — | `MINREADER_HARDCOVER_TOKEN` | *(empty)* | Optional Hardcover.app Bearer token for reading progress sync |
 | `--open` | — | `false` | Open the app in your default browser on startup |
 
 Example:
@@ -177,6 +179,7 @@ Everything persisted lives under `~/.cache/minreader/` (on Windows: `%USERPROFIL
 │   └── reader.js            # 60fps audio-driven word highlight sync, throttled lazy scroll, local font loader
 ├── parser.py                # PDF (OpenAI-compatible VLM → Markdown + PyMuPDF images), EPUB (ebooklib), SHA-256 cache
 ├── tts.py                   # kokoro-onnx wrapper, word timestamps, custom .npy voices, content-hashed LRU cache
+├── hardcover.py             # Optional async Hardcover.app GraphQL client (book linking & reading progress sync)
 ├── models.py                # Dataclasses & JSON serialization (Book, Chapter, Sentence, Word, MediaItem, WordTiming)
 ├── tests/
 │   └── test_core.py         # Unit tests for serialization, chapter grouping, caching, and TTS dash normalization

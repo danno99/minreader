@@ -15,6 +15,19 @@ from fastapi import HTTPException
 from fastapi.responses import JSONResponse, Response
 from nicegui import app, ui
 
+from hardcover import (
+    DEFAULT_HARDCOVER_TOKEN,
+    HardcoverBook,
+    delete_hardcover_link,
+    fetch_user_book_state_async,
+    load_hardcover_link,
+    map_hc_page_to_chapter_idx,
+    map_progress_to_hc_page,
+    save_hardcover_link,
+    search_books_async,
+    sync_progress_async,
+    verify_token_async,
+)
 from models import CACHE_ROOT, Book, Chapter, MediaItem, Sentence
 from parser import (
     DEFAULT_LANGUAGE,
@@ -59,6 +72,8 @@ _SETTING_KEYS = (
     "vlm_model",
     "vlm_api_key",
     "target_language",
+    "hardcover_token",
+    "hardcover_auto_sync",
 )
 
 
@@ -251,6 +266,9 @@ class ReaderState:
     vlm_model: str = field(default_factory=lambda: DEFAULT_VLM_MODEL)
     vlm_api_key: str = field(default_factory=lambda: DEFAULT_VLM_API_KEY)
     target_language: str = DEFAULT_LANGUAGE
+    hardcover_token: str = field(default_factory=lambda: DEFAULT_HARDCOVER_TOKEN)
+    hardcover_auto_sync: bool = True
+    hardcover_book: HardcoverBook | None = None
     loaded_synth: SynthesizedSentence | None = None
     synth_generation: int = 0
 
@@ -330,16 +348,19 @@ async def reader_page() -> None:
                 voice=state.voice,
                 speed=state.speed,
             )
-        elif state.chapter_idx + 1 < len(state.book.chapters):
-            next_ch = state.book.chapters[state.chapter_idx + 1]
-            if next_ch.sentences:
-                tts_engine.prefetch_sentence(
-                    state.book.book_id,
-                    next_ch.chapter_id,
-                    next_ch.sentences[0],
-                    voice=state.voice,
-                    speed=state.speed,
-                )
+        else:
+            for next_ch in state.book.chapters[state.chapter_idx + 1 :]:
+                if not next_ch.is_parsed:
+                    break
+                if next_ch.sentences:
+                    tts_engine.prefetch_sentence(
+                        state.book.book_id,
+                        next_ch.chapter_id,
+                        next_ch.sentences[0],
+                        voice=state.voice,
+                        speed=state.speed,
+                    )
+                    break
 
     async def load_and_play_sentence(
         sentence_idx: int,
@@ -461,10 +482,23 @@ async def reader_page() -> None:
             state.is_playing = False
             update_play_button()
             client.run_javascript("window.kokoroReader.pause();")
+            if state.hardcover_token.strip() and state.hardcover_book and state.hardcover_auto_sync:
+                asyncio.create_task(_auto_sync_hc())
             return
 
         ch = state.current_chapter
-        if not ch or not ch.sentences:
+        if not ch:
+            return
+        if not ch.sentences:
+            next_ch_idx = state.chapter_idx + 1
+            while next_ch_idx < len(state.book.chapters):
+                await render_chapter(next_ch_idx, preserve_scroll_dom=True)
+                if state.chapter_idx != next_ch_idx:
+                    return
+                if state.book.chapters[next_ch_idx].sentences:
+                    await load_and_play_sentence(0, auto_play=True)
+                    return
+                next_ch_idx += 1
             return
 
         loaded = state.loaded_synth
@@ -924,10 +958,17 @@ async def reader_page() -> None:
             media_store.clear()
             media_store.update(book.media)
             state.book = book
+            state.hardcover_book = load_hardcover_link(book.book_id)
             book_title_label.set_text(book.title)
             upload_panel.set_visibility(False)
             search_input.set_value("")
             refresh_chapter_list()
+            _update_hc_visibility()
+            if state.hardcover_token.strip():
+                if state.hardcover_book:
+                    asyncio.create_task(_refresh_hc_state_bg(book.book_id))
+                elif state.hardcover_auto_sync:
+                    asyncio.create_task(_auto_link_hc_bg(book.book_id, book.title))
 
             if book.source_format == "pdf" and not book.chapters[0].is_parsed:
                 client.run_javascript("window.scrollTo({ top: 0, behavior: 'auto' });")
@@ -1192,6 +1233,229 @@ async def reader_page() -> None:
         lookup_loading_row.set_visibility(False)
         lookup_body_html.set_content(answer_html)
 
+    # --- Hardcover.app Integration ---
+    def _update_hc_visibility() -> None:
+        show = bool(state.hardcover_token.strip()) and state.book.book_id != "demo-book"
+        try:
+            hc_btn.set_visibility(show)
+            if show:
+                hc_btn.props(f'icon={"bookmark_added" if state.hardcover_book else "bookmark_border"}')
+        except Exception:
+            pass
+
+    async def _maybe_auto_jump_hc(expected_book_id: str, hc_book: HardcoverBook) -> None:
+        if (
+            not state.hardcover_auto_sync
+            or state.book.book_id != expected_book_id
+            or state.chapter_idx != 0
+            or state.is_playing
+            or not hc_book.progress_pages
+            or hc_book.progress_pages <= 1
+        ):
+            return
+        target_idx = map_hc_page_to_chapter_idx(
+            hc_book.progress_pages, hc_book.pages, len(state.book.chapters)
+        )
+        if target_idx > 0:
+            await render_chapter(target_idx)
+            unit = "Page" if state.book.source_format == "pdf" else "Chapter"
+            ui.notify(f"Resumed from Hardcover: {unit} {target_idx + 1}", type="info")
+
+    async def _auto_link_hc_bg(expected_book_id: str, title: str) -> None:
+        if not state.hardcover_token.strip() or not title.strip():
+            return
+        try:
+            matches = await search_books_async(state.hardcover_token, title, limit=5)
+            if not matches or state.book.book_id != expected_book_id or state.hardcover_book is not None:
+                return
+            t_words = {w for w in title.lower().replace("-", " ").split() if len(w) >= 3}
+            best = matches[0]
+            for m in matches:
+                mt = m.title.lower()
+                if mt == title.lower() or title.lower() in mt or mt in title.lower():
+                    best = m
+                    break
+            m_words = {w for w in best.title.lower().replace("-", " ").split() if len(w) >= 3}
+            if t_words and m_words and not (t_words & m_words):
+                return
+            try:
+                best = await fetch_user_book_state_async(state.hardcover_token, best)
+            except Exception:
+                pass
+            if state.book.book_id != expected_book_id:
+                return
+            state.hardcover_book = best
+            save_hardcover_link(expected_book_id, best)
+            _update_hc_visibility()
+            if best.progress_pages and best.progress_pages > 1:
+                await _maybe_auto_jump_hc(expected_book_id, best)
+            else:
+                ui.notify(f"Hardcover: linked “{best.title}”", type="info")
+        except Exception as exc:
+            logger.debug("Hardcover auto-link skipped: %s", exc)
+
+    async def _refresh_hc_state_bg(expected_book_id: str) -> None:
+        if not state.hardcover_token.strip() or not state.hardcover_book:
+            return
+        try:
+            updated = await fetch_user_book_state_async(state.hardcover_token, state.hardcover_book)
+            if state.book.book_id == expected_book_id:
+                state.hardcover_book = updated
+                save_hardcover_link(expected_book_id, updated)
+                await _maybe_auto_jump_hc(expected_book_id, updated)
+        except Exception as exc:
+            logger.debug("Hardcover background state refresh skipped: %s", exc)
+
+    async def _auto_sync_hc() -> None:
+        if not state.hardcover_token.strip() or not state.hardcover_book:
+            return
+        hc_page_est, _ = map_progress_to_hc_page(
+            state.chapter_idx, len(state.book.chapters), state.hardcover_book.pages
+        )
+        if state.hardcover_book.progress_pages == hc_page_est:
+            return
+        book_sha = state.book.book_id
+        try:
+            updated, hc_page, pct = await sync_progress_async(
+                state.hardcover_token,
+                state.hardcover_book,
+                state.chapter_idx,
+                len(state.book.chapters),
+            )
+            if state.book.book_id == book_sha:
+                state.hardcover_book = updated
+                save_hardcover_link(book_sha, updated)
+                logger.info("Auto-synced Hardcover: p.%d (%d%%)", hc_page, pct)
+        except Exception as exc:
+            logger.warning("Hardcover auto-sync failed: %s", exc)
+
+    async def _sync_hc_now(mark_finished: bool = False) -> None:
+        if not state.hardcover_token.strip() or not state.hardcover_book:
+            return
+        try:
+            updated, hc_page, pct = await sync_progress_async(
+                state.hardcover_token,
+                state.hardcover_book,
+                state.chapter_idx,
+                len(state.book.chapters),
+                mark_finished=mark_finished,
+            )
+            state.hardcover_book = updated
+            save_hardcover_link(state.book.book_id, updated)
+            total_str = f"/{updated.pages}" if updated.pages else ""
+            verb = "Marked finished" if mark_finished else f"Synced p.{hc_page}{total_str} ({pct}%)"
+            ui.notify(f"Hardcover: {verb}", type="positive")
+            _refresh_hc_menu()
+        except Exception as exc:
+            ui.notify(f"Hardcover sync failed: {exc}", type="negative")
+
+    async def _link_hc_book(hc_book: HardcoverBook) -> None:
+        try:
+            hc_book = await fetch_user_book_state_async(state.hardcover_token, hc_book)
+        except Exception:
+            pass
+        state.hardcover_book = hc_book
+        save_hardcover_link(state.book.book_id, hc_book)
+        _update_hc_visibility()
+        _refresh_hc_menu()
+        ui.notify(f"Linked to “{hc_book.title}” on Hardcover", type="positive")
+
+    def _unlink_hc_book() -> None:
+        delete_hardcover_link(state.book.book_id)
+        state.hardcover_book = None
+        _update_hc_visibility()
+        _refresh_hc_menu()
+
+    async def _jump_to_hc_progress() -> None:
+        hc_book = state.hardcover_book
+        if not hc_book or not hc_book.progress_pages:
+            return
+        target_idx = map_hc_page_to_chapter_idx(
+            hc_book.progress_pages, hc_book.pages, len(state.book.chapters)
+        )
+        await render_chapter(target_idx)
+
+    def _refresh_hc_menu() -> None:
+        hc_menu_container.clear()
+        with hc_menu_container:
+            ui.label("Hardcover.app").classes("aa-section-label m-0")
+            hc_book = state.hardcover_book
+            if hc_book is not None:
+                ui.link(hc_book.title, hc_book.url, new_tab=True).classes(
+                    "text-sm font-semibold no-underline hover:underline"
+                ).style("color: var(--accent);")
+                meta_parts: list[str] = []
+                if hc_book.authors:
+                    meta_parts.append(hc_book.authors)
+                if hc_book.pages:
+                    meta_parts.append(f"{hc_book.pages} pages")
+                if meta_parts:
+                    ui.label(" · ".join(meta_parts)).classes("subtle-meta")
+                if hc_book.progress_pages:
+                    total_s = f" / {hc_book.pages}" if hc_book.pages else ""
+                    ui.label(f"Saved on Hardcover: p.{hc_book.progress_pages}{total_s}").classes("subtle-meta")
+
+                with ui.row().classes("w-full gap-1.5 pt-1"):
+                    ui.button(
+                        "Sync Now", icon="sync", on_click=lambda: _sync_hc_now(False)
+                    ).props("unelevated dense no-caps size=sm color=amber-8").classes("flex-1 text-xs")
+                    ui.button(
+                        "Finished", icon="check", on_click=lambda: _sync_hc_now(True)
+                    ).props("flat dense no-caps size=sm").classes("control-pill px-2.5 text-xs")
+
+                if hc_book.progress_pages:
+                    ui.button(
+                        f"Jump to Hardcover (p.{hc_book.progress_pages})",
+                        icon="shortcut",
+                        on_click=_jump_to_hc_progress,
+                    ).props("flat dense no-caps size=sm").classes("w-full control-pill text-xs")
+
+                ui.button("Unlink book", on_click=_unlink_hc_book).props(
+                    "flat dense no-caps size=xs"
+                ).classes("subtle-meta self-end")
+            else:
+                hc_results = ui.column().classes("w-full gap-1 max-h-56 overflow-y-auto")
+
+                async def _do_hc_search() -> None:
+                    q = (hc_search_inp.value or "").strip()
+                    if not q:
+                        return
+                    hc_results.clear()
+                    with hc_results:
+                        ui.label("Searching Hardcover…").classes("subtle-meta")
+                    try:
+                        matches = await search_books_async(state.hardcover_token, q, limit=6)
+                    except Exception as exc:
+                        hc_results.clear()
+                        with hc_results:
+                            ui.label(str(exc)).classes("text-xs text-red-400")
+                        return
+                    hc_results.clear()
+                    with hc_results:
+                        if not matches:
+                            ui.label("No matching books found.").classes("subtle-meta")
+                            return
+                        for m in matches:
+                            sub = m.authors or ""
+                            if m.pages:
+                                sub = f"{sub} · {m.pages}p" if sub else f"{m.pages}p"
+                            with ui.element("div").classes("search-result-item").on(
+                                "click", lambda _ev, b=m: _link_hc_book(b)
+                            ):
+                                ui.label(m.title).classes("text-xs font-semibold leading-tight")
+                                if sub:
+                                    ui.label(sub).classes("subtle-meta")
+
+                with ui.row().classes("w-full items-center gap-1 no-wrap"):
+                    hc_search_inp = (
+                        ui.input(value=state.book.title, placeholder="Search title on Hardcover…")
+                        .props("dense outlined")
+                        .classes("flex-1 text-xs")
+                    )
+                    hc_search_inp.on("keydown.enter", _do_hc_search)
+                    ui.button(icon="search", on_click=_do_hc_search).props("flat round dense size=sm")
+                hc_results.move(hc_menu_container)
+
     async def set_scroll_mode(continuous: bool) -> None:
         if state.continuous_scroll == continuous:
             return
@@ -1226,8 +1490,20 @@ async def reader_page() -> None:
         if next_sent < len(ch.sentences):
             await load_and_play_sentence(next_sent, auto_play=True)
         elif state.chapter_idx + 1 < len(state.book.chapters):
-            await render_chapter(state.chapter_idx + 1, preserve_scroll_dom=True)
-            await load_and_play_sentence(0, auto_play=True)
+            next_ch_idx = state.chapter_idx + 1
+            while next_ch_idx < len(state.book.chapters):
+                await render_chapter(next_ch_idx, preserve_scroll_dom=True)
+                if state.chapter_idx != next_ch_idx:
+                    return
+                next_ch = state.book.chapters[next_ch_idx]
+                if next_ch.sentences:
+                    await load_and_play_sentence(0, auto_play=True)
+                    if state.hardcover_token.strip() and state.hardcover_book and state.hardcover_auto_sync:
+                        asyncio.create_task(_auto_sync_hc())
+                    return
+                next_ch_idx += 1
+            state.is_playing = False
+            update_play_button()
         else:
             state.is_playing = False
             update_play_button()
@@ -1273,13 +1549,15 @@ async def reader_page() -> None:
             await render_chapter(state.chapter_idx + 1)
             return
 
+        if action == "toggle":
+            await toggle_play()
+            return
+
         ch = state.current_chapter
         if not ch or not ch.sentences:
             return
 
-        if action == "toggle":
-            await toggle_play()
-        elif action in ("next-word", "prev-word"):
+        if action in ("next-word", "prev-word"):
             # Sync with whatever word is currently highlighted in the browser.
             pos = await client.run_javascript("window.kokoroReader.getActivePosition();")
             base_wid = (
@@ -1372,6 +1650,43 @@ async def reader_page() -> None:
                     value=state.target_language,
                     on_change=on_language_change,
                 ).props("dense outlined options-dense").classes("w-full text-xs")
+
+                ui.separator().classes("my-1 opacity-20")
+                ui.label("Hardcover.app").classes("aa-section-label m-0")
+
+                def _on_hc_token_change(e) -> None:
+                    state.hardcover_token = (e.value or "").strip()
+                    _save_settings(state)
+                    _update_hc_visibility()
+
+                def _on_hc_auto_sync_change(e) -> None:
+                    state.hardcover_auto_sync = bool(e.value)
+                    _save_settings(state)
+
+                async def _test_hc_token() -> None:
+                    try:
+                        username = await verify_token_async(state.hardcover_token)
+                        ui.notify(f"Connected to Hardcover as @{username}", type="positive")
+                    except Exception as exc:
+                        ui.notify(f"Hardcover error: {exc}", type="negative")
+
+                with ui.row().classes("w-full items-center gap-1 no-wrap"):
+                    ui.input(
+                        label="API Token (optional)",
+                        value=state.hardcover_token,
+                        password=True,
+                        password_toggle_button=True,
+                        on_change=_on_hc_token_change,
+                    ).props("dense outlined").classes("flex-1 text-xs")
+                    ui.button("Test", on_click=_test_hc_token).props(
+                        "flat dense no-caps size=sm"
+                    ).classes("control-pill px-2 text-xs")
+
+                ui.switch(
+                    "Auto-link & sync",
+                    value=state.hardcover_auto_sync,
+                    on_change=_on_hc_auto_sync_change,
+                ).props("dense size=xs color=amber-8").classes("text-xs opacity-85")
             vlm_panel.set_visibility(False)
 
             # In-book search (press / or Ctrl+K)
@@ -1509,6 +1824,15 @@ async def reader_page() -> None:
                                         label, on_click=lambda f=flag: set_two_column(f)
                                     ).props("flat dense no-caps").classes(cls)
 
+            # Hardcover.app progress sync popover (visible when token is configured & a book is open)
+            with ui.button(
+                icon="bookmark_border",
+                on_click=lambda: _refresh_hc_menu(),
+            ).props("flat round dense size=sm").tooltip("Hardcover.app Sync") as hc_btn:
+                with ui.menu().props('anchor="bottom right" self="top right"').classes("aa-menu"):
+                    hc_menu_container = ui.column().classes("w-full gap-2")
+            hc_btn.set_visibility(False)
+
             # Focus Mode toggle (F key)
             ui.button(
                 icon="fullscreen",
@@ -1581,6 +1905,7 @@ async def reader_page() -> None:
 
     # Initial render
     await render_book_view(0)
+    _update_hc_visibility()
     client.run_javascript(f"window.kokoroReader.applyTheme({json.dumps(state.theme)});")
     _apply_typography()
     asyncio.create_task(_load_voices_async())
