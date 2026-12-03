@@ -162,7 +162,7 @@ mv voices/af_myvoice.npy ~/.cache/minreader/voices/
 
 Everything persisted lives under `~/.cache/minreader/` (on Windows: `%USERPROFILE%\.cache\minreader\`):
 - **`settings.json`** — UI & playback preferences (reading position is never persisted).
-- **`books/{sha256}/`** — Self-contained folder per book holding `original.json`, any translated `{lang}.json`, and `media/` for extracted images (delete one folder to clean up a book completely; source `.pdf`/`.epub` files are never duplicated).
+- **`books/{sha256}/`** — Self-contained folder per book holding `original.json`, any translated `{lang}.json`, optional `hardcover.json`, and `media/` for extracted images (delete one folder to clean up a book completely; source `.pdf`/`.epub` files are never duplicated).
 - **`models/`** — Downloaded Kokoro-ONNX weights (`kokoro-v1.0.onnx` and `voices-v1.0.bin`).
 - **`voices/`** — Optional custom `.npy` voice style embeddings.
 - **TTS audio** — Content-hashed in-memory LRU cache only (never written to disk, safe across re-parses and language switches).
@@ -175,8 +175,8 @@ Everything persisted lives under `~/.cache/minreader/` (on Windows: `%USERPROFIL
 .
 ├── main.py                  # NiceGUI web app, playback state, priority parse queue, settings, HTTP routes
 ├── static/
-│   ├── reader.css           # Themes (Light/Sepia/Dark), Markdown & typography styles, floating controls
-│   └── reader.js            # 60fps audio-driven word highlight sync, throttled lazy scroll, local font loader
+│   ├── reader.css           # 20 color schemes, fluid Markdown & typography styles, tap zones & floating controls
+│   └── reader.js            # 60fps audio-driven word highlight sync, O(log N) lazy scroll, Focus Mode, lookup trigger
 ├── parser.py                # PDF (OpenAI-compatible VLM → Markdown + PyMuPDF images), EPUB (ebooklib), SHA-256 cache
 ├── tts.py                   # kokoro-onnx wrapper, word timestamps, custom .npy voices, content-hashed LRU cache
 ├── hardcover.py             # Optional async Hardcover.app GraphQL client (book linking & reading progress sync)
