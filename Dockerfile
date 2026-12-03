@@ -5,8 +5,9 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     MINREADER_HOST=0.0.0.0 \
     MINREADER_PORT=7777 \
     MINREADER_CACHE_DIR=/data/cache/books \
-    MINREADER_MODELS_DIR=/data/cache/models \
-    MINREADER_SETTINGS_PATH=/data/cache/settings.json
+    MINREADER_VOICES_DIR=/data/cache/voices \
+    MINREADER_SETTINGS_PATH=/data/cache/settings.json \
+    HF_HOME=/data/cache/huggingface
 
 WORKDIR /app
 
@@ -19,12 +20,14 @@ COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
 
 # Install Python dependencies first so code edits reuse this cached layer
 COPY pyproject.toml ./
-RUN uv pip install --system --no-cache -r pyproject.toml
+RUN uv pip install --system --no-cache -r pyproject.toml \
+    --extra-index-url https://download.pytorch.org/whl/cpu \
+    --index-strategy unsafe-best-match
 
-COPY main.py parser.py tts.py models.py ./
+COPY main.py parser.py tts.py models.py hardcover.py ./
 COPY static ./static
 
-RUN mkdir -p /data/cache/books /data/cache/models /data/cache/voices
+RUN mkdir -p /data/cache/books /data/cache/voices /data/cache/huggingface
 
 EXPOSE 7777
 

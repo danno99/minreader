@@ -942,14 +942,14 @@ def parse_book_bytes(
 def create_demo_book() -> Book:
     """Create a built-in sample book so users can test read-along immediately."""
     ch1_paragraphs = [
-        "Welcome to minReader, a minimal, distraction-free PDF and EPUB read-along web application powered entirely by Python and Kokoro-ONNX.",
+        "Welcome to minReader, a minimal, distraction-free PDF and EPUB read-along web application powered entirely by Python and Kyutai Pocket TTS.",
         "Press Space or click Play below to start listening. As each sentence is spoken, every word highlights smoothly in real time.",
-        "You can click any word on this page to jump playback straight to that exact spot. Use the Left and Right arrow keys to step word by word, or hold Shift with the arrow keys to jump between sentences.",
-        "When you are ready to read your own book, open the sidebar on the left and drag and drop any PDF or EPUB file.",
+        "Click any word to jump playback straight to that spot, or double-click a word (or drag-select a passage) to look it up with your local model. Use the Left and Right arrow keys to step word by word, Shift with arrows for sentences, / to search, and F for Focus Mode.",
+        "When you are ready to read your own book, open the sidebar on the left and drop any PDF or EPUB file.",
     ]
     ch2_paragraphs = [
-        "Kokoro-ONNX synthesizes natural speech locally on your CPU without requiring PyTorch. Each sentence is generated on demand while the next sentence is pre-fetched in the background for seamless transitions.",
-        "Try switching between Light, Sepia, and Dark themes, or adjusting the typography and playback speed to match your reading comfort.",
+        "Kyutai Pocket TTS synthesizes natural, expressive speech locally on your CPU. Each sentence is generated on demand while the next sentences are pre-fetched in the background for seamless transitions, and playback speed adjusts instantly.",
+        "Try switching between the 20 terminal-inspired color schemes, opening the Aa menu for fonts and 2-Page Spread, or connecting Hardcover.app in the Tune panel.",
     ]
     chapters = [
         _build_chapter_from_items(0, "Getting Started", [("paragraph", p) for p in ch1_paragraphs]),

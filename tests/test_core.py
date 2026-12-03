@@ -1,4 +1,4 @@
-"""Unit tests for Kokoro Reader core models, parser, caching, and TTS text rules."""
+"""Unit tests for minReader core models, parser, caching, and TTS text rules."""
 
 from __future__ import annotations
 

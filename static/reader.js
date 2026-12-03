@@ -88,15 +88,18 @@
   }
 
   window.kokoroReader = {
-    loadAndPlay(url, timings, startSec, chapterIdx, wordId, autoPlay) {
+    loadAndPlay(url, timings, startSec, chapterIdx, wordId, autoPlay, playbackRate) {
       const audio = getAudio();
       if (!audio) return;
       state.timings = timings || [];
       state.playingChapterIdx = chapterIdx;
       setHighlight(chapterIdx, wordId, true);
 
+      const rate = Math.max(0.5, Math.min(3.0, Number(playbackRate) || 1.0));
       const startPlayback = () => {
         try {
+          audio.preservesPitch = true;
+          audio.playbackRate = rate;
           audio.currentTime = Math.max(0, startSec || 0);
         } catch (e) {}
         if (autoPlay) {
@@ -116,6 +119,16 @@
         };
         audio.addEventListener('loadedmetadata', onMeta);
       }
+    },
+
+    setPlaybackRate(playbackRate) {
+      const audio = getAudio();
+      if (!audio) return;
+      const rate = Math.max(0.5, Math.min(3.0, Number(playbackRate) || 1.0));
+      try {
+        audio.preservesPitch = true;
+        audio.playbackRate = rate;
+      } catch (e) {}
     },
 
     seekWithinCurrent(startSec, chapterIdx, wordId, autoPlay) {

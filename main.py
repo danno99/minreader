@@ -1,4 +1,4 @@
-"""Kokoro-ONNX PDF/EPUB Read-Along Web App (NiceGUI)."""
+"""minReader — Local PDF & EPUB Read-Along Web App (NiceGUI + Kyutai Pocket TTS)."""
 
 from __future__ import annotations
 
@@ -40,13 +40,13 @@ from parser import (
     parse_book_bytes,
     parse_pdf_page_async,
 )
-from tts import DEFAULT_VOICE, KokoroTTSEngine, SynthesizedSentence
+from tts import DEFAULT_HF_TOKEN, DEFAULT_VOICE, SynthesizedSentence, TTSEngine, language_to_iso
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 # Shared TTS engine (loads model once, shares LRU cache across requests).
-tts_engine = KokoroTTSEngine()
+tts_engine = TTSEngine()
 # In-memory store for extracted PDF/EPUB images served via /api/media/{media_id}.
 media_store: dict[str, MediaItem] = {}
 # Max concurrent VLM page requests (matches llama-server --parallel slots).
@@ -75,6 +75,7 @@ _SETTING_KEYS = (
     "background_parse",
     "hardcover_token",
     "hardcover_auto_sync",
+    "hf_token",
 )
 
 
@@ -293,6 +294,7 @@ class ReaderState:
     hardcover_token: str = field(default_factory=lambda: DEFAULT_HARDCOVER_TOKEN)
     hardcover_auto_sync: bool = True
     hardcover_book: HardcoverBook | None = None
+    hf_token: str = field(default_factory=lambda: DEFAULT_HF_TOKEN)
     loaded_synth: SynthesizedSentence | None = None
     synth_generation: int = 0
 
@@ -320,6 +322,8 @@ async def reader_page() -> None:
 
     saved = _load_settings()
     state = ReaderState(**{k: saved[k] for k in _SETTING_KEYS if k in saved})
+    if state.hf_token.strip():
+        tts_engine.set_hf_token(state.hf_token)
     client = ui.context.client
     dark_mode = ui.dark_mode(value=state.theme not in LIGHT_THEMES)
     voices = [state.voice]
@@ -336,7 +340,7 @@ async def reader_page() -> None:
                     state.voice = loaded_voices[0]
                 voice_select.set_options(loaded_voices, value=state.voice)
         except Exception as exc:
-            logger.error("Failed to load Kokoro voices: %s", exc)
+            logger.error("Failed to load Pocket TTS voices: %s", exc)
             ui.notify(f"TTS model warning: {exc}", type="warning", timeout=8000)
         finally:
             if did_set_busy:
@@ -372,6 +376,7 @@ async def reader_page() -> None:
         ):
             _schedule_batch(state.book, state.chapter_idx + 1)
 
+        tts_lang = language_to_iso(state.target_language)
         remaining = lookahead
         # Prefetch up to `lookahead` sentences in the current chapter, then spill into subsequent parsed chapters.
         for s_idx in range(state.sentence_idx + 1, len(ch.sentences)):
@@ -383,6 +388,7 @@ async def reader_page() -> None:
                 ch.sentences[s_idx],
                 voice=state.voice,
                 speed=state.speed,
+                lang=tts_lang,
             )
             remaining -= 1
 
@@ -399,6 +405,7 @@ async def reader_page() -> None:
                         sent,
                         voice=state.voice,
                         speed=state.speed,
+                        lang=tts_lang,
                     )
                     remaining -= 1
 
@@ -430,6 +437,7 @@ async def reader_page() -> None:
                 sent,
                 voice=state.voice,
                 speed=state.speed,
+                lang=language_to_iso(state.target_language),
             )
         except Exception as exc:
             logger.exception("TTS synthesis failed")
@@ -457,7 +465,7 @@ async def reader_page() -> None:
         client.run_javascript(
             f"window.kokoroReader.loadAndPlay("
             f"{json.dumps(audio_url)}, {timings_json}, {start_sec:.4f}, "
-            f"{state.chapter_idx}, {state.word_id}, {'true' if auto_play else 'false'});"
+            f"{state.chapter_idx}, {state.word_id}, {'true' if auto_play else 'false'}, {state.speed:.2f});"
         )
         prefetch_next()
 
@@ -493,7 +501,6 @@ async def reader_page() -> None:
             and loaded.chapter_id == ch.chapter_id
             and loaded.sentence_id == word.sentence_id
             and loaded.voice == state.voice
-            and abs(loaded.speed - state.speed) < 1e-6
         ):
             start_sec = 0.0
             for timing in loaded.timings:
@@ -548,7 +555,6 @@ async def reader_page() -> None:
             and loaded.chapter_id == ch.chapter_id
             and loaded.sentence_id == state.sentence_idx
             and loaded.voice == state.voice
-            and abs(loaded.speed - state.speed) < 1e-6
         ):
             state.is_playing = True
             update_play_button()
@@ -1086,9 +1092,7 @@ async def reader_page() -> None:
     async def on_speed_change(e) -> None:
         state.speed = float(e.value)
         _save_settings(state)
-        state.loaded_synth = None
-        if state.is_playing:
-            await load_and_play_sentence(state.sentence_idx, target_word_id=state.word_id, auto_play=True)
+        client.run_javascript(f"window.kokoroReader.setPlaybackRate({state.speed:.2f});")
 
     def set_theme(theme: str) -> None:
         state.theme = theme
@@ -1788,6 +1792,23 @@ async def reader_page() -> None:
                     value=state.hardcover_auto_sync,
                     on_change=_on_hc_auto_sync_change,
                 ).props("dense size=xs color=primary").classes("text-xs opacity-85")
+
+                ui.separator().classes("my-1 opacity-20")
+                ui.label("Pocket TTS").classes("aa-section-label m-0")
+
+                def _on_hf_token_change(e) -> None:
+                    state.hf_token = (e.value or "").strip()
+                    _save_settings(state)
+                    tts_engine.set_hf_token(state.hf_token)
+                    state.loaded_synth = None
+
+                ui.input(
+                    label="Hugging Face Token (voice cloning)",
+                    value=state.hf_token,
+                    password=True,
+                    password_toggle_button=True,
+                    on_change=_on_hf_token_change,
+                ).props("dense outlined").classes("w-full text-xs")
             vlm_panel.set_visibility(False)
 
             # In-book search (press / or Ctrl+K)

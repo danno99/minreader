@@ -1,4 +1,4 @@
-"""Kokoro-ONNX TTS engine wrapper, phoneme-weighted word timestamps, and LRU audio cache."""
+"""Kyutai Pocket TTS engine wrapper, word-level timing estimation, and in-memory LRU audio cache."""
 
 from __future__ import annotations
 
@@ -13,35 +13,33 @@ from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
-import httpx
 import numpy as np
 import soundfile as sf
-from kokoro_onnx import Kokoro
+from pocket_tts import TTSModel
 
 from models import CACHE_ROOT, Sentence, WordTiming
 
 logger = logging.getLogger(__name__)
-logging.getLogger("phonemizer").setLevel(logging.ERROR)
+logging.getLogger("pocket_tts").setLevel(logging.WARNING)
 
-MODELS_DIR = Path(
-    os.environ.get("MINREADER_MODELS_DIR", str(CACHE_ROOT / "models"))
+CUSTOM_VOICES_DIR = Path(
+    os.environ.get("MINREADER_VOICES_DIR", str(CACHE_ROOT / "voices"))
 )
-CUSTOM_VOICES_DIR = MODELS_DIR.parent / "voices"
-MODEL_FILENAME = "kokoro-v1.0.onnx"
-VOICES_FILENAME = "voices-v1.0.bin"
-DEFAULT_VOICE = "am_michael"
-
-MODEL_URLS = {
-    MODEL_FILENAME: (
-        "https://github.com/thewh1teagle/kokoro-onnx/releases/download/"
-        "model-files-v1.0/kokoro-v1.0.onnx"
-    ),
-    VOICES_FILENAME: (
-        "https://github.com/thewh1teagle/kokoro-onnx/releases/download/"
-        "model-files-v1.0/voices-v1.0.bin"
-    ),
-}
+DEFAULT_HF_TOKEN = os.environ.get("HF_TOKEN", "")
+BUILTIN_VOICES = [
+    "alba",
+    "marius",
+    "javert",
+    "jean",
+    "fantine",
+    "cosette",
+    "eponine",
+    "azelma",
+]
+DEFAULT_VOICE = "alba"
+_CUSTOM_VOICE_EXTS = frozenset({".wav", ".mp3", ".flac", ".ogg", ".safetensors"})
 
 _PUNCT_PAUSE_WEIGHTS = {
     ",": 2.2,
@@ -61,11 +59,16 @@ _DOTTED_IDENT_RE = re.compile(r"(?<=[A-Za-z_])\.(?=[A-Za-z_])")
 
 
 def _prepare_spoken_text(text: str) -> str:
-    """Normalize punctuation for natural Kokoro prosody without altering displayed text."""
+    """Normalize punctuation for natural TTS prosody without altering displayed text."""
     out = _SPACED_DASH_RE.sub(" — ", text)
     out = _EMPTY_PARENS_RE.sub("", out)
     out = _DOTTED_IDENT_RE.sub(" dot ", out)
     return out
+
+
+def language_to_iso(target_language: str) -> str:
+    """Return a normalized language slug (kept for interface consistency)."""
+    return (target_language or "en").strip().lower()[:2] or "en"
 
 
 @dataclass(slots=True)
@@ -88,90 +91,98 @@ def make_cache_key(
     chapter_id: int,
     sentence_id: int,
     voice: str,
-    speed: float,
+    speed: float = 1.0,
     text: str = "",
 ) -> str:
-    raw = f"{book_id}:{chapter_id}:{sentence_id}:{voice}:{speed:.2f}:{text}"
+    # Speed is applied natively via browser audio.playbackRate (0ms, no re-synthesis needed).
+    raw = f"{book_id}:{chapter_id}:{sentence_id}:{voice}:{text}"
     return hashlib.sha1(raw.encode()).hexdigest()[:16]
 
 
-def ensure_models(models_dir: Path = MODELS_DIR) -> tuple[Path, Path]:
-    """Ensure kokoro-v1.0.onnx and voices-v1.0.bin exist locally, downloading if missing."""
-    models_dir.mkdir(parents=True, exist_ok=True)
-    for filename, url in MODEL_URLS.items():
-        dest = models_dir / filename
-        if dest.exists() and dest.stat().st_size > 0:
-            continue
-        logger.info("Downloading %s from %s ...", filename, url)
-        part = dest.with_suffix(dest.suffix + ".part")
-        try:
-            with httpx.stream("GET", url, follow_redirects=True, timeout=180.0) as resp:
-                resp.raise_for_status()
-                with part.open("wb") as f:
-                    for chunk in resp.iter_bytes(chunk_size=1024 * 256):
-                        f.write(chunk)
-            part.replace(dest)
-            logger.info("Downloaded %s (%d bytes)", filename, dest.stat().st_size)
-        except Exception as exc:
-            part.unlink(missing_ok=True)
-            raise RuntimeError(
-                f"Failed to download {filename} from {url}. "
-                f"Please download {MODEL_FILENAME} and {VOICES_FILENAME} manually into {models_dir}."
-            ) from exc
+class TTSEngine:
+    """Thread-safe Kyutai Pocket TTS engine with voice-state caching, prefetching, and LRU audio cache."""
 
-    return models_dir / MODEL_FILENAME, models_dir / VOICES_FILENAME
-
-
-class KokoroTTSEngine:
-    """Thread-safe Kokoro-ONNX wrapper with LRU caching and background pre-fetching."""
-
-    def __init__(self, models_dir: Path = MODELS_DIR, max_cache_size: int = 64) -> None:
-        self._models_dir = models_dir
-        self._max_cache_size = max_cache_size
-        self._kokoro: Kokoro | None = None
-        self._init_lock = threading.Lock()
+    def __init__(
+        self,
+        voices_dir: Path = CUSTOM_VOICES_DIR,
+        max_cache_items: int = 128,
+    ) -> None:
+        self.voices_dir = voices_dir
+        self.max_cache_items = max_cache_items
+        self._model: TTSModel | None = None
+        self._load_lock = threading.Lock()
         self._synth_lock = threading.Lock()
         self._cache_lock = threading.Lock()
         self._cache: OrderedDict[str, SynthesizedSentence] = OrderedDict()
         self._in_flight: set[str] = set()
-        self._custom_voices: dict[str, np.ndarray] = {}
-        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="kokoro-tts")
+        self._voice_states: dict[str, Any] = {}
+        self._custom_voice_paths: dict[str, Path] = {}
+        self._hf_token: str = DEFAULT_HF_TOKEN.strip()
+        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pocket-tts")
 
     @property
     def is_loaded(self) -> bool:
-        return self._kokoro is not None
+        return self._model is not None
 
-    def load(self) -> Kokoro:
-        """Load the Kokoro-ONNX model once (downloads model files if missing)."""
-        if self._kokoro is not None:
-            return self._kokoro
-        with self._init_lock:
-            if self._kokoro is None:
-                model_path, voices_path = ensure_models(self._models_dir)
-                self._kokoro = Kokoro(str(model_path), str(voices_path))
-        return self._kokoro
+    def set_hf_token(self, token: str) -> None:
+        """Apply a Hugging Face token for gated voice-cloning weights and reload model on next use if changed."""
+        tok = (token or "").strip()
+        if tok == self._hf_token:
+            return
+        self._hf_token = tok
+        if tok:
+            os.environ["HF_TOKEN"] = tok
+        else:
+            os.environ.pop("HF_TOKEN", None)
+        with self._load_lock, self._synth_lock:
+            self._model = None
+            self._voice_states.clear()
 
-    def _load_custom_voices(self) -> dict[str, np.ndarray]:
-        """Scan ~/.cache/minreader/voices for .npy style embeddings and cache them in memory."""
-        custom: dict[str, np.ndarray] = {}
-        if CUSTOM_VOICES_DIR.is_dir():
-            for npy_path in sorted(CUSTOM_VOICES_DIR.glob("*.npy")):
-                try:
-                    custom[npy_path.stem] = np.asarray(np.load(npy_path), dtype=np.float32)
-                except Exception as exc:
-                    logger.warning("Skipping invalid custom voice %s: %s", npy_path, exc)
-        self._custom_voices = custom
-        return custom
+    def load(self) -> TTSModel:
+        if self._model is not None:
+            return self._model
+        with self._load_lock:
+            if self._model is None:
+                logger.info("Loading Kyutai Pocket TTS model…")
+                self._model = TTSModel.load_model()
+                logger.info(
+                    "Pocket TTS loaded (sample_rate=%s)",
+                    getattr(self._model, "sample_rate", "unknown"),
+                )
+        return self._model
+
+    def _scan_custom_voices(self) -> list[str]:
+        found: dict[str, Path] = {}
+        if self.voices_dir.exists():
+            for p in sorted(self.voices_dir.iterdir()):
+                if p.is_file() and p.suffix.lower() in _CUSTOM_VOICE_EXTS:
+                    found[p.stem] = p
+        self._custom_voice_paths = found
+        return list(found.keys())
 
     def get_voices(self) -> list[str]:
-        """Return available built-in and custom (.npy) Kokoro voice names."""
-        kokoro = self.load()
-        built_in = set(kokoro.get_voices())
-        custom = set(self._load_custom_voices().keys())
-        return sorted(built_in | custom)
+        self.load()
+        custom = self._scan_custom_voices()
+        merged = list(BUILTIN_VOICES)
+        for name in custom:
+            if name not in merged:
+                merged.append(name)
+        return merged
+
+    def _get_voice_state(self, model: TTSModel, voice: str) -> Any:
+        name = voice or DEFAULT_VOICE
+        if name not in self._voice_states:
+            if name in self._custom_voice_paths:
+                prompt_arg = str(self._custom_voice_paths[name])
+            elif name in BUILTIN_VOICES:
+                prompt_arg = name
+            else:
+                prompt_arg = DEFAULT_VOICE
+            logger.info("Loading Pocket TTS voice state: %s", prompt_arg)
+            self._voice_states[name] = model.get_state_for_audio_prompt(prompt_arg)
+        return self._voice_states[name]
 
     def get_cached(self, cache_key: str) -> SynthesizedSentence | None:
-        """Retrieve a cached synthesized sentence by its URL cache_key."""
         with self._cache_lock:
             item = self._cache.get(cache_key)
             if item is not None:
@@ -182,79 +193,29 @@ class KokoroTTSEngine:
         with self._cache_lock:
             self._cache[item.cache_key] = item
             self._cache.move_to_end(item.cache_key)
-            while len(self._cache) > self._max_cache_size:
+            while len(self._cache) > self.max_cache_items:
                 self._cache.popitem(last=False)
 
-    def _word_weight(self, kokoro: Kokoro, word_text: str) -> float:
-        """Estimate relative duration weight for a word using phonemes + punctuation pause."""
-        if word_text in ("-", "--", "—", "–"):
-            return 2.4
-        clean = _STRIP_PUNCT_RE.sub("", word_text)
-        phoneme_len = 0.0
+    def _word_weight(self, word_text: str) -> float:
+        """Estimate relative spoken duration weight for a word using syllables + punctuation pauses."""
+        clean = _STRIP_PUNCT_RE.sub("", word_text).lower()
         if clean:
-            try:
-                tokenizer = getattr(kokoro, "tokenizer", None)
-                if tokenizer is not None and hasattr(tokenizer, "phonemize"):
-                    phonemes = tokenizer.phonemize(clean, lang="en-us")
-                    phoneme_len = float(len(phonemes.strip()))
-            except Exception:
-                phoneme_len = 0.0
-        if phoneme_len <= 0.0:
-            phoneme_len = max(1.0, float(len(clean) or len(word_text)))
+            vowels = len(re.findall(r"[aeiouy]+", clean))
+            base = max(1.0, 0.55 * len(clean) + 1.35 * max(1, vowels))
+        else:
+            base = 1.0
 
-        # Add a small pause weight for trailing punctuation.
         pause = 0.0
-        stripped_end = word_text.rstrip("\"'”’)]")
-        if stripped_end:
-            pause = _PUNCT_PAUSE_WEIGHTS.get(stripped_end[-1], 0.0)
-
-        # Base articulatory floor so very short words ("a", "I") still get visible highlight time.
-        return max(1.2, phoneme_len) + pause
-
-    def _align_model_timings(
-        self,
-        sentence: Sentence,
-        spoken_timings: list,
-        duration_sec: float,
-    ) -> list[WordTiming] | None:
-        """Align phoneme-level Timing objects from kokoro.create_timed() to sentence words."""
-        words = sentence.words
-        if not words or not spoken_timings:
-            return None
-
-        # Group contiguous non-whitespace phoneme timings into word spans.
-        spans: list[tuple[float, float]] = []
-        cur_start: float | None = None
-        cur_end: float = 0.0
-        for item in spoken_timings:
-            ph = str(getattr(item, "phoneme", getattr(item, "token", "")))
-            st = float(getattr(item, "start", 0.0))
-            en = float(getattr(item, "end", st))
-            if ph.isspace() or not ph:
-                if cur_start is not None:
-                    spans.append((cur_start, cur_end))
-                    cur_start = None
-            else:
-                if cur_start is None:
-                    cur_start = st
-                cur_end = max(cur_end, en)
-        if cur_start is not None:
-            spans.append((cur_start, cur_end))
-
-        if len(spans) != len(words):
-            return None
-
-        timings: list[WordTiming] = []
-        cursor = 0.0
-        for idx, (word, (_st, en)) in enumerate(zip(words, spans)):
-            end = duration_sec if idx == len(words) - 1 else min(duration_sec, max(cursor + 0.02, en))
-            timings.append(WordTiming(word_id=word.word_id, start_sec=cursor, end_sec=end))
-            cursor = end
-        return timings
+        for ch in reversed(word_text):
+            if ch in _PUNCT_PAUSE_WEIGHTS:
+                pause = _PUNCT_PAUSE_WEIGHTS[ch]
+                break
+            if ch.isalnum():
+                break
+        return base + pause
 
     def _compute_word_timings(
         self,
-        kokoro: Kokoro,
         sentence: Sentence,
         duration_sec: float,
     ) -> list[WordTiming]:
@@ -263,7 +224,7 @@ class KokoroTTSEngine:
         if not words:
             return []
 
-        weights = [self._word_weight(kokoro, w.text) for w in words]
+        weights = [self._word_weight(w.text) for w in words]
         total_weight = sum(weights) or float(len(words))
 
         timings: list[WordTiming] = []
@@ -285,66 +246,46 @@ class KokoroTTSEngine:
         sentence: Sentence,
         voice: str = DEFAULT_VOICE,
         speed: float = 1.0,
+        lang: str = "en",
     ) -> SynthesizedSentence:
-        """Synthesize a single sentence (or return from LRU cache)."""
+        """Synthesize a single sentence at 1.0x (speed is applied via browser playbackRate)."""
         spoken_text = _prepare_spoken_text(sentence.text)
-        key = make_cache_key(book_id, chapter_id, sentence.sentence_id, voice, speed, spoken_text)
+        key = make_cache_key(book_id, chapter_id, sentence.sentence_id, voice, 1.0, spoken_text)
         cached = self.get_cached(key)
         if cached is not None:
             return cached
 
-        kokoro = self.load()
+        model = self.load()
         with self._synth_lock:
-            # Double-check cache after acquiring synthesis lock.
             cached = self.get_cached(key)
             if cached is not None:
                 return cached
 
-            voice_arg: str | np.ndarray = self._custom_voices.get(voice, voice)
-            spoken_timings: list = []
-            try:
-                if not any(ch.isalnum() for ch in spoken_text):
-                    raise ValueError("No speakable characters")
-                if hasattr(kokoro, "create_timed"):
-                    samples, sample_rate, spoken_timings = kokoro.create_timed(
-                        spoken_text,
-                        voice=voice_arg,
-                        speed=float(speed),
-                        lang="en-us",
-                    )
-                else:
-                    samples, sample_rate = kokoro.create(
-                        spoken_text,
-                        voice=voice_arg,
-                        speed=float(speed),
-                        lang="en-us",
-                    )
-            except ValueError as exc:
-                if "Nothing to synthesize" in str(exc) or "No speakable characters" in str(exc):
-                    # Gracefully emit a brief silence for symbol-only lines (e.g. '>>>') instead of crashing.
-                    sample_rate = 24000
-                    samples = np.zeros(int(sample_rate * 0.2), dtype=np.float32)
-                    spoken_timings = []
-                else:
-                    raise
-            samples = np.asarray(samples, dtype=np.float32)
-            duration_sec = float(len(samples)) / float(sample_rate) if sample_rate > 0 else 0.0
+            sample_rate = int(getattr(model, "sample_rate", 24000))
+            if not any(ch.isalnum() for ch in spoken_text):
+                samples = np.zeros(int(sample_rate * 0.2), dtype=np.float32)
+            else:
+                v_state = self._get_voice_state(model, voice)
+                audio = model.generate_audio(v_state, spoken_text)
+                if hasattr(audio, "detach"):
+                    audio = audio.detach().cpu().numpy()
+                samples = np.asarray(audio, dtype=np.float32).squeeze()
+                if samples.ndim > 1:
+                    samples = samples[0]
 
+            duration_sec = float(len(samples)) / float(sample_rate) if sample_rate > 0 else 0.0
             buf = io.BytesIO()
             sf.write(buf, samples, sample_rate, format="WAV", subtype="PCM_16")
             wav_bytes = buf.getvalue()
 
-            timings = (
-                self._align_model_timings(sentence, spoken_timings, duration_sec)
-                or self._compute_word_timings(kokoro, sentence, duration_sec)
-            )
+            timings = self._compute_word_timings(sentence, duration_sec)
             result = SynthesizedSentence(
                 cache_key=key,
                 book_id=book_id,
                 chapter_id=chapter_id,
                 sentence_id=sentence.sentence_id,
                 voice=voice,
-                speed=float(speed),
+                speed=1.0,
                 wav_bytes=wav_bytes,
                 duration_sec=duration_sec,
                 timings=timings,
@@ -359,9 +300,11 @@ class KokoroTTSEngine:
         sentence: Sentence,
         voice: str = DEFAULT_VOICE,
         speed: float = 1.0,
+        lang: str = "en",
     ) -> SynthesizedSentence:
         """Async wrapper around synthesize_sentence."""
-        key = make_cache_key(book_id, chapter_id, sentence.sentence_id, voice, speed, _prepare_spoken_text(sentence.text))
+        spoken_text = _prepare_spoken_text(sentence.text)
+        key = make_cache_key(book_id, chapter_id, sentence.sentence_id, voice, 1.0, spoken_text)
         cached = self.get_cached(key)
         if cached is not None:
             return cached
@@ -373,7 +316,8 @@ class KokoroTTSEngine:
             chapter_id,
             sentence,
             voice,
-            speed,
+            1.0,
+            lang,
         )
 
     def prefetch_sentence(
@@ -383,9 +327,11 @@ class KokoroTTSEngine:
         sentence: Sentence,
         voice: str = DEFAULT_VOICE,
         speed: float = 1.0,
+        lang: str = "en",
     ) -> None:
         """Schedule background synthesis for the next sentence if not already cached."""
-        key = make_cache_key(book_id, chapter_id, sentence.sentence_id, voice, speed, _prepare_spoken_text(sentence.text))
+        spoken_text = _prepare_spoken_text(sentence.text)
+        key = make_cache_key(book_id, chapter_id, sentence.sentence_id, voice, 1.0, spoken_text)
         if self.get_cached(key) is not None:
             return
         with self._cache_lock:
@@ -395,7 +341,9 @@ class KokoroTTSEngine:
 
         def _worker() -> None:
             try:
-                self.synthesize_sentence(book_id, chapter_id, sentence, voice=voice, speed=speed)
+                self.synthesize_sentence(
+                    book_id, chapter_id, sentence, voice=voice, speed=1.0, lang=lang
+                )
             except Exception as exc:
                 logger.warning("Prefetch failed for sentence %s: %s", sentence.sentence_id, exc)
             finally:

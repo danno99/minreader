@@ -5,13 +5,12 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "minreader"
 version = "0.1.0"
-description = "Minimal, distraction-free local PDF & EPUB read-along web app powered by Kokoro-ONNX and llama.cpp"
+description = "Minimal, distraction-free local PDF & EPUB read-along web app powered by Kyutai Pocket TTS and OpenAI-compatible Vision APIs"
 readme = "README.md"
 requires-python = ">=3.10,<3.14"
 dependencies = [
     "nicegui>=2.0.0",
-    "kokoro-onnx>=0.4.0",
-    "onnxruntime>=1.19.0",
+    "pocket-tts",
     "pymupdf>=1.24.0",
     "ebooklib>=0.18",
     "beautifulsoup4>=4.12.0",
@@ -22,4 +21,4 @@ dependencies = [
 ]
 
 [tool.setuptools]
-py-modules = ["main", "models", "parser", "tts"]
+py-modules = ["hardcover", "main", "models", "parser", "tts"]
