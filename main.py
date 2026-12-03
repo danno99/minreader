@@ -126,6 +126,31 @@ FONT_PRESETS: dict[str, str] = {
 }
 DEFAULT_FONT = "Serif (Georgia)"
 
+# (key, label, is_dark, bg_hex, surface_hex, fg_hex, accent_hex)
+THEME_OPTIONS: tuple[tuple[str, str, bool, str, str, str, str], ...] = (
+    ("dark", "Dark", True, "#111317", "#181b21", "#e5e7eb", "#f59e0b"),
+    ("oled-black", "OLED Black", True, "#000000", "#0d0f12", "#e4e6ea", "#f59e0b"),
+    ("gruvbox-dark", "Gruvbox Dark", True, "#282828", "#32302f", "#ebdbb2", "#fabd2f"),
+    ("catppuccin-mocha", "Catppuccin Mocha", True, "#1e1e2e", "#26263a", "#cdd6f4", "#cba6f7"),
+    ("catppuccin-macchiato", "Macchiato", True, "#24273a", "#2d3148", "#cad3f5", "#8aadf4"),
+    ("tokyo-night", "Tokyo Night", True, "#1a1b26", "#24283b", "#c0caf5", "#7aa2f7"),
+    ("nord", "Nord", True, "#2e3440", "#3b4252", "#eceff4", "#88c0d0"),
+    ("dracula", "Dracula", True, "#282a36", "#313444", "#f8f8f2", "#bd93f9"),
+    ("one-dark", "One Dark", True, "#282c34", "#313640", "#d7dae0", "#61afef"),
+    ("monokai-pro", "Monokai Pro", True, "#2d2a2e", "#383539", "#fcfcfa", "#ffd866"),
+    ("solarized-dark", "Solarized Dark", True, "#002b36", "#073642", "#a9b7b7", "#2aa198"),
+    ("rose-pine", "Rosé Pine", True, "#191724", "#1f1d2e", "#e0def4", "#ebbcba"),
+    ("everforest", "Everforest", True, "#2d353b", "#343f44", "#d3c6aa", "#a7c080"),
+    ("kanagawa", "Kanagawa", True, "#1f1f28", "#2a2a37", "#dcd7ba", "#e6c384"),
+    ("ayu-mirage", "Ayu Mirage", True, "#1f2430", "#272d3b", "#cbccc6", "#ffcc66"),
+    ("light", "Light", False, "#fafaf8", "#ffffff", "#1b1f24", "#d97706"),
+    ("sepia", "Sepia", False, "#f5ecd9", "#fbf5e6", "#3b2f21", "#b45309"),
+    ("gruvbox-light", "Gruvbox Light", False, "#fbf1c7", "#f2e5bc", "#3c3836", "#b57614"),
+    ("catppuccin-latte", "Catppuccin Latte", False, "#eff1f5", "#e6e9ef", "#4c4f69", "#8839ef"),
+    ("solarized-light", "Solarized Light", False, "#fdf6e3", "#eee8d5", "#586e75", "#b58900"),
+)
+LIGHT_THEMES: frozenset[str] = frozenset(k for k, _lbl, is_dark, *_rest in THEME_OPTIONS if not is_dark)
+
 STATIC_DIR = Path(__file__).parent / "static"
 app.add_static_files("/static", str(STATIC_DIR))
 
@@ -187,10 +212,7 @@ def _render_chapter_html(chapter: Chapter, chapter_idx: int) -> str:
         sent_chunks: list[str] = []
         for sent in paragraphs.get(p_idx, []):
             spans = [
-                f'<span id="word-{chapter_idx}-{w.word_id}" '
-                f'data-chapter="{chapter_idx}" '
-                f'data-sentence="{sent.sentence_id}" '
-                f'class="reader-word">{html.escape(w.text)}</span>'
+                f'<span class="w" id="w{chapter_idx}-{w.word_id}">{html.escape(w.text)}</span>'
                 for w in sent.words
             ]
             if spans:
@@ -299,7 +321,7 @@ async def reader_page() -> None:
     saved = _load_settings()
     state = ReaderState(**{k: saved[k] for k in _SETTING_KEYS if k in saved})
     client = ui.context.client
-    dark_mode = ui.dark_mode(value=state.theme == "dark")
+    dark_mode = ui.dark_mode(value=state.theme not in LIGHT_THEMES)
     voices = [state.voice]
 
     async def _load_voices_async() -> None:
@@ -337,11 +359,10 @@ async def reader_page() -> None:
     def update_play_button() -> None:
         play_btn.props(f'icon={"pause" if state.is_playing else "play_arrow"}')
 
-    def prefetch_next() -> None:
+    def prefetch_next(lookahead: int = 2) -> None:
         ch = state.current_chapter
         if not ch:
             return
-        next_idx = state.sentence_idx + 1
         # Proactively parse the next PDF page when nearing the end of the current page.
         if (
             state.book.source_format == "pdf"
@@ -351,27 +372,35 @@ async def reader_page() -> None:
         ):
             _schedule_batch(state.book, state.chapter_idx + 1)
 
-        if next_idx < len(ch.sentences):
+        remaining = lookahead
+        # Prefetch up to `lookahead` sentences in the current chapter, then spill into subsequent parsed chapters.
+        for s_idx in range(state.sentence_idx + 1, len(ch.sentences)):
+            if remaining <= 0:
+                return
             tts_engine.prefetch_sentence(
                 state.book.book_id,
                 ch.chapter_id,
-                ch.sentences[next_idx],
+                ch.sentences[s_idx],
                 voice=state.voice,
                 speed=state.speed,
             )
-        else:
+            remaining -= 1
+
+        if remaining > 0:
             for next_ch in state.book.chapters[state.chapter_idx + 1 :]:
                 if not next_ch.is_parsed:
                     break
-                if next_ch.sentences:
+                for sent in next_ch.sentences:
+                    if remaining <= 0:
+                        return
                     tts_engine.prefetch_sentence(
                         state.book.book_id,
                         next_ch.chapter_id,
-                        next_ch.sentences[0],
+                        sent,
                         voice=state.voice,
                         speed=state.speed,
                     )
-                    break
+                    remaining -= 1
 
     async def load_and_play_sentence(
         sentence_idx: int,
@@ -1064,7 +1093,7 @@ async def reader_page() -> None:
     def set_theme(theme: str) -> None:
         state.theme = theme
         _save_settings(state)
-        if theme == "dark":
+        if theme not in LIGHT_THEMES:
             dark_mode.enable()
         else:
             dark_mode.disable()
@@ -1449,7 +1478,7 @@ async def reader_page() -> None:
                 with ui.row().classes("w-full gap-1.5 pt-1"):
                     ui.button(
                         "Sync Now", icon="sync", on_click=lambda: _sync_hc_now(False)
-                    ).props("unelevated dense no-caps size=sm color=amber-8").classes("flex-1 text-xs")
+                    ).props("unelevated dense no-caps size=sm color=primary").classes("flex-1 text-xs")
                     if is_finished:
                         ui.button(
                             "Resume", icon="undo", on_click=lambda: _sync_hc_now(False)
@@ -1721,7 +1750,7 @@ async def reader_page() -> None:
                     "Background-parse full book",
                     value=state.background_parse,
                     on_change=_on_bg_parse_change,
-                ).props("dense size=xs color=amber-8").classes("text-xs opacity-85")
+                ).props("dense size=xs color=primary").classes("text-xs opacity-85")
 
                 ui.separator().classes("my-1 opacity-20")
                 ui.label("Hardcover.app").classes("aa-section-label m-0")
@@ -1758,7 +1787,7 @@ async def reader_page() -> None:
                     "Auto-link & sync",
                     value=state.hardcover_auto_sync,
                     on_change=_on_hc_auto_sync_change,
-                ).props("dense size=xs color=amber-8").classes("text-xs opacity-85")
+                ).props("dense size=xs color=primary").classes("text-xs opacity-85")
             vlm_panel.set_visibility(False)
 
             # In-book search (press / or Ctrl+K)
@@ -1782,7 +1811,7 @@ async def reader_page() -> None:
                 "text-sm font-medium truncate max-w-[120px] sm:max-w-[200px] md:max-w-xs opacity-90"
             )
             with ui.row().classes("items-center gap-1.5 no-wrap min-w-0 cursor-default"):
-                header_spinner = ui.spinner(size="xs", color="amber-8")
+                header_spinner = ui.spinner(size="xs", color="primary")
                 header_spinner.set_visibility(False)
                 header_queue_html = ui.html("", sanitize=False)
                 header_queue_html.set_visibility(False)
@@ -1911,23 +1940,32 @@ async def reader_page() -> None:
                 on_click=lambda: client.run_javascript("window.kokoroReader.toggleFocusMode();"),
             ).props("flat round dense size=sm").tooltip("Focus mode (F)")
 
-            # Theme color swatches pill (Light / Sepia / Dark)
-            theme_dots: dict[str, ui.button] = {}
-            with ui.element("div").classes("control-pill gap-2 px-2.5 py-1.5"):
-                for t_name, t_label, t_bg in (
-                    ("light", "Light theme", "#fafaf8"),
-                    ("sepia", "Sepia theme", "#efe2c6"),
-                    ("dark", "Dark theme", "#1b1e25"),
-                ):
-                    active_cls = "theme-dot active-theme" if state.theme == t_name else "theme-dot"
-                    dot = (
-                        ui.button("", on_click=lambda n=t_name: set_theme(n))
-                        .props("flat round unelevated")
-                        .classes(active_cls)
-                        .style(f"background-color: {t_bg} !important;")
-                        .tooltip(t_label)
-                    )
-                    theme_dots[t_name] = dot
+            # Theme picker popover with live mini preview cards (Dark & Light sections)
+            theme_dots: dict[str, ui.element] = {}
+            with ui.button(icon="palette").props("flat round dense size=sm").tooltip("Color Scheme"):
+                with ui.menu().props('anchor="bottom right" self="top right"').classes("aa-menu theme-menu"):
+                    with ui.column().classes("w-full gap-2.5"):
+                        for section_label, want_dark in (("Dark", True), ("Light", False)):
+                            ui.label(section_label).classes("aa-section-label m-0")
+                            with ui.element("div").classes("theme-grid"):
+                                for t_name, t_label, is_dark, t_bg, t_surf, t_fg, t_acc in THEME_OPTIONS:
+                                    if is_dark != want_dark:
+                                        continue
+                                    active_cls = "theme-card active-theme" if state.theme == t_name else "theme-card"
+                                    with ui.element("div").classes(active_cls).style(
+                                        f"background-color: {t_bg}; color: {t_fg};"
+                                    ).on("click", lambda _ev, n=t_name: set_theme(n)) as card:
+                                        with ui.element("div").classes("theme-card-top"):
+                                            ui.label(t_label).classes("theme-card-name").style(f"color: {t_fg};")
+                                            ui.label("Aa").classes("theme-card-aa").style(
+                                                f"background-color: {t_surf}; color: {t_acc};"
+                                            )
+                                        with ui.element("div").classes("theme-card-dots"):
+                                            for hex_c in (t_surf, t_fg, t_acc):
+                                                ui.element("span").classes("theme-card-dot").style(
+                                                    f"background-color: {hex_c};"
+                                                )
+                                    theme_dots[t_name] = card
 
     with ui.element("div").classes("reader-stage"):
         with ui.element("div").classes("page-nav-zone").props('title="Previous ([)"').on(
@@ -1953,14 +1991,14 @@ async def reader_page() -> None:
             lookup_title = ui.label("").classes("lookup-query flex-1")
             ui.button(icon="close", on_click=on_close_lookup).props("flat round dense size=xs")
         with ui.row().classes("items-center gap-2") as lookup_loading_row:
-            ui.spinner(size="xs", color="amber-8")
+            ui.spinner(size="xs", color="primary")
             ui.label("Asking model…").classes("subtle-meta")
         lookup_body_html = ui.html("", sanitize=False).classes("lookup-body")
     lookup_card.set_visibility(False)
 
     # Minimal floating bottom control bar
     with ui.element("div").classes("floating-bar"):
-        play_btn = ui.button(icon="play_arrow", on_click=toggle_play).props("round dense unelevated color=amber-8")
+        play_btn = ui.button(icon="play_arrow", on_click=toggle_play).props("round dense unelevated color=primary")
 
         ui.select(
             options=SPEED_OPTIONS,

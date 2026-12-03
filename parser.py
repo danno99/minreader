@@ -7,6 +7,7 @@ Includes SHA-256 parsed-book caching in ~/.cache/minreader/books/{sha256}.json
 from __future__ import annotations
 
 import asyncio
+import atexit
 import base64
 import hashlib
 import html
@@ -102,6 +103,54 @@ def save_cached_book(book: Book, target_language: str = DEFAULT_LANGUAGE) -> Pat
         return dest
 
 
+_pending_saves_lock = threading.Lock()
+_pending_saves: dict[tuple[str, str], tuple[Book, str, threading.Timer]] = {}
+
+
+def schedule_save_cached_book(
+    book: Book,
+    target_language: str = DEFAULT_LANGUAGE,
+    delay: float = 2.5,
+) -> None:
+    """Debounce full-book JSON cache writes so rapid parallel page parses batch into one flush."""
+    key = (book.book_id, _lang_slug(target_language))
+
+    def _flush() -> None:
+        with _pending_saves_lock:
+            entry = _pending_saves.pop(key, None)
+        if entry is not None:
+            b, lang, _t = entry
+            try:
+                save_cached_book(b, target_language=lang)
+            except Exception:
+                pass
+
+    with _pending_saves_lock:
+        old = _pending_saves.get(key)
+        if old is not None:
+            old[2].cancel()
+        timer = threading.Timer(delay, _flush)
+        timer.daemon = True
+        _pending_saves[key] = (book, target_language, timer)
+        timer.start()
+
+
+def flush_pending_saves() -> None:
+    """Flush any debounced book cache writes synchronously (called on clean shutdown)."""
+    with _pending_saves_lock:
+        items = list(_pending_saves.values())
+        _pending_saves.clear()
+    for b, lang, timer in items:
+        timer.cancel()
+        try:
+            save_cached_book(b, target_language=lang)
+        except Exception:
+            pass
+
+
+atexit.register(flush_pending_saves)
+
+
 # Common abbreviations that should not trigger a sentence break.
 _ABBREVIATIONS = frozenset({
     "mr.", "mrs.", "ms.", "dr.", "prof.", "sr.", "jr.", "st.", "vs.",
@@ -187,33 +236,6 @@ def _build_chapter_from_items(
     for kind, payload in items:
         if kind == "image":
             blocks.append(ContentBlock(kind="image", media_id=payload))
-            continue
-
-        if kind == "code":
-            code_lines = [ln for ln in payload.splitlines() if ln.strip()]
-            if not code_lines:
-                continue
-            for line in code_lines:
-                tokens = line.split()
-                if not tokens:
-                    continue
-                words = [
-                    Word(word_id=word_id + i, sentence_id=sentence_id, text=tok)
-                    for i, tok in enumerate(tokens)
-                ]
-                word_id += len(words)
-                sentences.append(
-                    Sentence(
-                        sentence_id=sentence_id,
-                        chapter_id=chapter_id,
-                        text=line,
-                        words=words,
-                        paragraph_index=para_idx,
-                    )
-                )
-                sentence_id += 1
-            blocks.append(ContentBlock(kind="code", paragraph_index=para_idx))
-            para_idx += 1
             continue
 
         sent_texts = _split_into_sentences(payload)
@@ -392,17 +414,9 @@ def _build_chapter_from_markdown(
                     parts.append(NavigableString(src[last : m.start()]))
                 tok = m.group(0)
                 if q_idx < len(token_queue):
-                    wid, sid = token_queue[q_idx]
+                    wid, _sid = token_queue[q_idx]
                     q_idx += 1
-                    span = soup.new_tag(
-                        "span",
-                        id=f"word-{chapter_id}-{wid}",
-                        attrs={
-                            "data-chapter": str(chapter_id),
-                            "data-sentence": str(sid),
-                            "class": "reader-word",
-                        },
-                    )
+                    span = soup.new_tag("span", id=f"w{chapter_id}-{wid}", attrs={"class": "w"})
                     span.string = tok
                     parts.append(span)
                 else:
@@ -474,7 +488,7 @@ async def _vlm_parse_page_async(
                     {"type": "text", "text": prompt},
                     {
                         "type": "image_url",
-                        "image_url": {"url": f"data:image/png;base64,{b64_img}"},
+                        "image_url": {"url": f"data:image/jpeg;base64,{b64_img}"},
                     },
                 ],
             }
@@ -682,7 +696,7 @@ def _extract_page_images(
 
 
 def _render_and_extract_page(book: Book, page_idx: int) -> tuple[bytes | None, list[tuple[str, str]]]:
-    """Render a PDF page to 150 DPI PNG and extract its embedded images (runs in worker thread).
+    """Render a PDF page to 150 DPI JPEG and extract its embedded images (runs in worker thread).
 
     Returns (None, []) for completely blank PDF pages so we skip the VLM call entirely.
     """
@@ -694,8 +708,8 @@ def _render_and_extract_page(book: Book, page_idx: int) -> tuple[bytes | None, l
         img_items = _extract_page_images(doc, page, book, page_idx)
         if not img_items and not page.get_text("text").strip() and not page.get_drawings():
             return None, []
-        page_png = page.get_pixmap(dpi=150).tobytes("png")
-        return page_png, img_items
+        page_jpg = page.get_pixmap(dpi=150, alpha=False).tobytes("jpeg", jpg_quality=85)
+        return page_jpg, img_items
     finally:
         doc.close()
 
@@ -717,12 +731,12 @@ async def parse_pdf_page_async(
         if existing.is_parsed:
             return existing
 
-        page_png, img_items = await asyncio.to_thread(_render_and_extract_page, book, page_idx)
-        if page_png is None:
+        page_jpg, img_items = await asyncio.to_thread(_render_and_extract_page, book, page_idx)
+        if page_jpg is None:
             md_text = ""
         else:
             md_text = await _vlm_parse_page_async(
-                page_png,
+                page_jpg,
                 vlm_url=vlm_url,
                 target_language=target_language,
                 num_images=len(img_items),
@@ -737,7 +751,7 @@ async def parse_pdf_page_async(
         )
         chapter.group_title = existing.group_title
         book.chapters[page_idx] = chapter
-        await asyncio.to_thread(save_cached_book, book, target_language)
+        schedule_save_cached_book(book, target_language)
         return chapter
 
 

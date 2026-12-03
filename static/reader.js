@@ -22,13 +22,13 @@
   function setHighlight(chapterIdx, wordId, shouldScroll) {
     if (chapterIdx === state.activeChapterIdx && wordId === state.activeWordId) return;
     if (state.activeChapterIdx !== null && state.activeWordId !== null) {
-      const prev = document.getElementById('word-' + state.activeChapterIdx + '-' + state.activeWordId);
+      const prev = document.getElementById('w' + state.activeChapterIdx + '-' + state.activeWordId);
       if (prev) prev.classList.remove('active-word');
     }
     state.activeChapterIdx = chapterIdx;
     state.activeWordId = wordId;
     if (chapterIdx !== null && wordId !== null) {
-      const el = document.getElementById('word-' + chapterIdx + '-' + wordId);
+      const el = document.getElementById('w' + chapterIdx + '-' + wordId);
       if (el) {
         el.classList.add('active-word');
         if (shouldScroll) {
@@ -186,36 +186,56 @@
 
     checkVisibleUnparsed() {
       if (performance.now() < state.suppressObserverUntil) return;
+      const sections = document.querySelectorAll('.reader-section');
+      const n = sections.length;
+      if (!n) return;
+
       const vh = window.innerHeight || document.documentElement.clientHeight;
       const margin = 900;
       const anchorY = vh * 0.30;
-      const sections = document.querySelectorAll('.reader-section');
-      let activeIdx = null;
-      let activeDist = Infinity;
-      let bestUnparsedIdx = null;
-      let bestUnparsedDist = Infinity;
       const center = vh / 2;
 
-      for (const sec of sections) {
-        const rect = sec.getBoundingClientRect();
-        const idx = parseInt(sec.dataset.chapter, 10);
-        if (Number.isNaN(idx)) continue;
+      // Binary search for the first section whose bottom >= anchorY (O(log N) layout reads).
+      let lo = 0;
+      let hi = n - 1;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (sections[mid].getBoundingClientRect().bottom < anchorY) {
+          lo = mid + 1;
+        } else {
+          hi = mid;
+        }
+      }
 
-        // Track whichever section covers (or is closest to) the upper third of the viewport.
-        if (rect.top <= anchorY && rect.bottom >= anchorY) {
-          activeIdx = idx;
-          activeDist = 0;
-        } else if (activeDist > 0) {
-          const d = Math.min(Math.abs(rect.top - anchorY), Math.abs(rect.bottom - anchorY));
-          if (d < activeDist) {
-            activeDist = d;
-            activeIdx = idx;
+      const activeSec = sections[lo];
+      const activeIdx = parseInt(activeSec.dataset.chapter, 10);
+
+      // Scan only the small local window around `lo` within ±margin of the viewport for unparsed pages.
+      let bestUnparsedIdx = null;
+      let bestUnparsedDist = Infinity;
+
+      for (let i = lo; i >= 0; i--) {
+        const sec = sections[i];
+        const rect = sec.getBoundingClientRect();
+        if (rect.bottom < -margin) break;
+        if (sec.dataset.parsed === '0' && rect.top <= vh + margin) {
+          const idx = parseInt(sec.dataset.chapter, 10);
+          if (!Number.isNaN(idx) && !state.requestedChapters.has(idx)) {
+            const dist = Math.abs((rect.top + rect.bottom) / 2 - center);
+            if (dist < bestUnparsedDist) {
+              bestUnparsedDist = dist;
+              bestUnparsedIdx = idx;
+            }
           }
         }
-
-        // Also check for unparsed placeholders within 900px of the viewport.
-        if (sec.dataset.parsed === '0' && rect.bottom >= -margin && rect.top <= vh + margin) {
-          if (!state.requestedChapters.has(idx)) {
+      }
+      for (let i = lo + 1; i < n; i++) {
+        const sec = sections[i];
+        const rect = sec.getBoundingClientRect();
+        if (rect.top > vh + margin) break;
+        if (sec.dataset.parsed === '0' && rect.bottom >= -margin) {
+          const idx = parseInt(sec.dataset.chapter, 10);
+          if (!Number.isNaN(idx) && !state.requestedChapters.has(idx)) {
             const dist = Math.abs((rect.top + rect.bottom) / 2 - center);
             if (dist < bestUnparsedDist) {
               bestUnparsedDist = dist;
@@ -225,7 +245,7 @@
         }
       }
 
-      if (activeIdx !== null && activeIdx !== state.lastReportedChapter && typeof emitEvent === 'function') {
+      if (!Number.isNaN(activeIdx) && activeIdx !== state.lastReportedChapter && typeof emitEvent === 'function') {
         state.lastReportedChapter = activeIdx;
         emitEvent('chapter-active', { chapter_idx: activeIdx });
       }
@@ -449,8 +469,8 @@
 
   // Double-click any word -> instant dictionary/explanation lookup without moving cursor.
   document.addEventListener('dblclick', function(e) {
-    const target = e.target.closest('.reader-word');
-    if (!target) return;
+    const target = e.target.closest('.w');
+    if (!target || !target.closest('.reader-canvas')) return;
     cancelPendingWordClick();
     hideExplainBtn();
     const sel = window.getSelection ? window.getSelection().toString().trim() : '';
@@ -460,14 +480,14 @@
     }
   });
 
-  // Delegate clicks on any .reader-word span:
+  // Delegate clicks on any .w span inside .reader-canvas:
   // - Single click (no drag, no selection, not double-click) -> jump & read
   // - Double-click -> instant word lookup without moving cursor
   // - Drag-select -> select text & show "✦ Explain" without moving cursor
   // - Alt+Click -> instant word lookup without moving cursor
   document.addEventListener('click', function(e) {
-    const target = e.target.closest('.reader-word');
-    if (!target) return;
+    const target = e.target.closest('.w');
+    if (!target || !target.closest('.reader-canvas')) return;
     if (e.detail >= 2 || wasDragSelect) {
       cancelPendingWordClick();
       return;
@@ -487,10 +507,10 @@
       }
       return;
     }
-    const chIdx = parseInt(target.dataset.chapter, 10);
     const idStr = target.id || '';
-    const lastDash = idStr.lastIndexOf('-');
-    const wordId = lastDash >= 0 ? parseInt(idStr.slice(lastDash + 1), 10) : NaN;
+    const dash = idStr.indexOf('-');
+    const chIdx = (idStr.charAt(0) === 'w' && dash > 1) ? parseInt(idStr.slice(1, dash), 10) : NaN;
+    const wordId = dash >= 0 ? parseInt(idStr.slice(dash + 1), 10) : NaN;
     if (!Number.isNaN(chIdx) && !Number.isNaN(wordId) && typeof emitEvent === 'function') {
       cancelPendingWordClick();
       wordClickTimer = setTimeout(function() {

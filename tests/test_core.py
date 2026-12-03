@@ -12,7 +12,7 @@ from ebooklib import epub
 
 import parser as reader_parser
 from models import Book, Chapter, ContentBlock, MediaItem, Sentence, Word
-from tts import _SPACED_DASH_RE
+from tts import _SPACED_DASH_RE, _prepare_spoken_text
 
 
 class TestCore(unittest.TestCase):
@@ -124,6 +124,21 @@ class TestCore(unittest.TestCase):
         raw = "read-along text - A new clause -- and self-attention"
         normalized = _SPACED_DASH_RE.sub(" — ", raw)
         self.assertEqual(normalized, "read-along text — A new clause — and self-attention")
+
+    def test_spoken_text_strips_empty_parens_and_reads_dotted_identifiers(self) -> None:
+        raw = "Wrap sorted() around dictionary.keys() in Python 3.11."
+        self.assertEqual(
+            _prepare_spoken_text(raw),
+            "Wrap sorted around dictionary dot keys in Python 3.11.",
+        )
+
+    def test_markdown_compact_spans_and_skips_code_blocks(self) -> None:
+        md = "Hello world.\n\n```python\nprint('skip me')\n```\n\nNext line."
+        ch = reader_parser._build_chapter_from_markdown(0, "Page 1", md, [])
+        texts = [s.text for s in ch.sentences]
+        self.assertEqual(texts, ["Hello world.", "Next line."])
+        self.assertIn('<span class="w" id="w0-0">Hello</span>', ch.rendered_html)
+        self.assertNotIn("data-chapter", ch.rendered_html)
 
     def test_external_media_and_language_scoped_cache(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
