@@ -137,7 +137,7 @@ html, body {
 .reader-canvas {
   max-width: min(100%, var(--reader-max-width, 68ch));
   margin: 0 auto;
-  padding: clamp(1.75rem, 4vh, 3.25rem) clamp(1rem, 3cqi, 2.5rem) 8.5rem;
+  padding: clamp(0.75rem, 1.5vh, 1.25rem) clamp(1rem, 3cqi, 2.5rem) 5.25rem;
   line-height: var(--reader-line-height, 1.78);
   text-align: var(--reader-text-align, left);
   font-size: var(--reader-font-size, 19px);
@@ -184,14 +184,14 @@ html, body {
   font-weight: 700;
   line-height: 1.28;
   margin-top: 0;
-  margin-bottom: 1.45rem;
+  margin-bottom: 0.9rem;
   letter-spacing: -0.02em;
   color: var(--text-primary);
 }
 
 .reader-section {
-  padding-bottom: 2.5rem;
-  margin-bottom: 2.5rem;
+  padding-bottom: 1.35rem;
+  margin-bottom: 1.35rem;
   border-bottom: 1px solid var(--border-subtle);
   content-visibility: auto;
   contain-intrinsic-size: auto 420px;
@@ -845,7 +845,7 @@ html, body {
   flex: 0 1 min(100cqi, var(--reader-max-width, 68ch));
   min-width: 0;
   width: 100%;
-  margin: 0;
+  margin: 0 auto;
 }
 
 .reader-stage > .reader-canvas.two-column {
@@ -853,7 +853,8 @@ html, body {
 }
 
 .page-nav-zone {
-  flex: 1 0 clamp(2.5rem, 4cqi, 6rem);
+  flex: 0 0 64px;
+  width: 64px;
   display: flex;
   justify-content: center;
   align-items: flex-start;
