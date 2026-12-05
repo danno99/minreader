@@ -204,6 +204,7 @@
       if (el) {
         el.innerHTML = innerHtml;
         el.dataset.parsed = '1';
+        enhanceContent(el);
       }
       state.requestedChapters.delete(chapterIdx);
     },
@@ -541,9 +542,104 @@
     }
   });
 
+  // Offline, zero-dependency syntax highlighting + progressive KaTeX math rendering.
+  const CODE_TOKEN_RE = new RegExp(
+    [
+      '(?<cmt>#[^\\n]*|\\/\\/[^\\n]*|\\/\\*[\\s\\S]*?\\*\\/)',
+      '(?<str>"""[\\s\\S]*?"""|\'\'\'[\\s\\S]*?\'\'\'|"(?:\\\\.|[^"\\\\\\n])*"|\'(?:\\\\.|[^\'\\\\\\n])*\'|`(?:\\\\.|[^`\\\\])*`)',
+      '(?<dec>@[A-Za-z_]\\w*)',
+      '(?<num>\\b0[xX][0-9a-fA-F_]+\\b|\\b\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?\\b)',
+      '(?<kw>\\b(?:def|class|return|import|from|as|if|elif|else|for|while|break|continue|pass|try|except|finally|raise|with|yield|lambda|async|await|and|or|not|in|is|None|True|False|self|const|let|var|function|new|this|typeof|instanceof|export|default|switch|case|null|undefined|true|false|fn|pub|struct|enum|impl|trait|match|mut|use|mod|crate|go|defer|chan|interface|package|type|int|float|str|bool|void|public|private|static|SELECT|FROM|WHERE|JOIN|INSERT|UPDATE|DELETE|CREATE|TABLE|GROUP|ORDER|BY|LIMIT)\\b)',
+      '(?<fn>\\b[A-Za-z_]\\w*(?=\\s*\\())',
+    ].join('|'),
+    'g'
+  );
+
+  function escapeHtml(s) {
+    return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  }
+
+  function highlightCodeBlock(codeEl) {
+    if (!codeEl || codeEl.dataset.hl === '1') return;
+    codeEl.dataset.hl = '1';
+    const raw = codeEl.textContent || '';
+    if (!raw || raw.length > 20000) return;
+    let out = '';
+    let last = 0;
+    CODE_TOKEN_RE.lastIndex = 0;
+    let m;
+    while ((m = CODE_TOKEN_RE.exec(raw)) !== null) {
+      if (m.index > last) out += escapeHtml(raw.slice(last, m.index));
+      const g = m.groups;
+      let cls = 'hl-kw';
+      if (g.cmt) cls = 'hl-cmt';
+      else if (g.str) cls = 'hl-str';
+      else if (g.dec) cls = 'hl-dec';
+      else if (g.num) cls = 'hl-num';
+      else if (g.fn) cls = 'hl-fn';
+      out += '<span class="' + cls + '">' + escapeHtml(m[0]) + '</span>';
+      last = m.index + m[0].length;
+    }
+    if (last < raw.length) out += escapeHtml(raw.slice(last));
+    codeEl.innerHTML = out;
+  }
+
+  function renderMathIn(root) {
+    if (typeof window.renderMathInElement !== 'function' || !root) return;
+    try {
+      window.renderMathInElement(root, {
+        delimiters: [
+          { left: '$$', right: '$$', display: true },
+          { left: '$', right: '$', display: false },
+          { left: '\\(', right: '\\)', display: false },
+          { left: '\\[', right: '\\]', display: true },
+        ],
+        ignoredTags: ['script', 'noscript', 'style', 'textarea', 'pre', 'code'],
+        throwOnError: false,
+      });
+    } catch (e) {}
+  }
+
+  function enhanceContent(root) {
+    if (!root) return;
+    const codes = root.querySelectorAll ? root.querySelectorAll('pre > code') : [];
+    for (let i = 0; i < codes.length; i++) {
+      highlightCodeBlock(codes[i]);
+    }
+    if (root.querySelector && (root.querySelector('.reader-math, .reader-inline-math') || root.classList.contains('lookup-body'))) {
+      renderMathIn(root);
+    }
+  }
+
+  function attachContentObservers() {
+    const targets = document.querySelectorAll('.reader-canvas, .lookup-body');
+    targets.forEach((el) => {
+      if (el.dataset.obsAttached) return;
+      el.dataset.obsAttached = '1';
+      enhanceContent(el);
+      let rafPending = false;
+      const obs = new MutationObserver(() => {
+        if (rafPending) return;
+        rafPending = true;
+        requestAnimationFrame(() => {
+          rafPending = false;
+          enhanceContent(el);
+        });
+      });
+      obs.observe(el, { childList: true, subtree: true });
+    });
+  }
+
   // Notify Python when a sentence finishes playing.
-  document.addEventListener('DOMContentLoaded', attachAudioEvents);
+  document.addEventListener('DOMContentLoaded', () => {
+    attachAudioEvents();
+    attachContentObservers();
+  });
+  window.addEventListener('load', () => {
+    document.querySelectorAll('.reader-canvas, .lookup-body').forEach(renderMathIn);
+  });
   attachAudioEvents();
+  attachContentObservers();
   function attachAudioEvents() {
     const audio = getAudio();
     if (!audio || audio.dataset.eventsAttached) return;

@@ -307,7 +307,12 @@ class ReaderState:
 
 @ui.page("/")
 async def reader_page() -> None:
-    ui.add_head_html('<link rel="stylesheet" href="/static/reader.css">')
+    ui.add_head_html(
+        '<link rel="stylesheet" href="/static/reader.css">'
+        '<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">'
+        '<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>'
+        '<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js"></script>'
+    )
     ui.add_body_html(
         '<audio id="reader-audio" preload="auto" style="display:none;"></audio>'
         '<script src="/static/reader.js"></script>'

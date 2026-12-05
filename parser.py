@@ -29,7 +29,7 @@ import pymupdf
 from bs4 import BeautifulSoup, NavigableString
 from ebooklib import epub
 
-from models import CACHE_ROOT, Book, Chapter, ContentBlock, MediaItem, Sentence, Word
+from models import CACHE_ROOT, Book, Chapter, MediaItem, Sentence, Word
 
 DEFAULT_LLM_URL = os.environ.get("MINREADER_LLM_URL", "http://localhost:8080")
 DEFAULT_LLM_MODEL = os.environ.get("MINREADER_LLM_MODEL", "")
@@ -275,7 +275,16 @@ _FIGURE_MARKER_RE = re.compile(r"\[\[\s*FIGURE\s*\]\]", re.IGNORECASE)
 _WORD_TOKEN_RE = re.compile(r"\S+")
 _OUTER_FENCE_RE = re.compile(r"^```(?:markdown|md)?\s*\n(.*?)\n```\s*$", re.DOTALL | re.IGNORECASE)
 _DOT_LEADER_RE = re.compile(r"(?:\.\s*){4,}")
-_BLOCK_TAGS = frozenset({"h1", "h2", "h3", "h4", "h5", "h6", "p", "li", "blockquote", "td", "th"})
+_DISPLAY_MATH_RE = re.compile(r"\$\$(.+?)\$\$", re.DOTALL)
+_INLINE_MATH_RE = re.compile(r"(?<!\\)(?<!\$)\$(?!\s)([^\n$`]+?)(?<!\s)\$(?!\$|\d)")
+_CURRENCY_RE = re.compile(r"^\d[\d,.\s]*(?:[kKmMbB]|USD|EUR|GBP)?$")
+_CAPTION_PREFIX_RE = re.compile(r"^(?:figure|fig\.|table|listing|diagram)\s+\d", re.IGNORECASE)
+_CALLOUT_PREFIX_RE = re.compile(r"^(note|tip|hint|warning|caution|important)\b", re.IGNORECASE)
+_BLOCK_TAGS = frozenset({
+    "h1", "h2", "h3", "h4", "h5", "h6", "p", "li", "blockquote", "td", "th", "figcaption", "dt", "dd",
+})
+_EPUB_STRIP_ATTRS = frozenset({"style", "class", "id", "width", "height", "bgcolor", "color", "align", "valign"})
+_EPUB_DROP_TAGS = ("script", "style", "nav", "noscript", "iframe", "object", "embed", "link", "meta", "title", "head")
 
 
 def _normalize_whitespace(text: str) -> str:
@@ -333,35 +342,113 @@ def _split_into_sentences(paragraph: str, max_words: int = 55) -> list[str]:
     return [s for s in sentences if s and any(ch.isalnum() for ch in s)]
 
 
-def _build_chapter_from_items(
+def _is_skipped_text_node(node: NavigableString) -> bool:
+    for parent in node.parents:
+        if parent is None:
+            break
+        if parent.name == "pre":
+            return True
+        cls = parent.get("class") or []
+        if "reader-math" in cls or "reader-inline-math" in cls:
+            return True
+    return False
+
+
+def _decorate_soup(soup: BeautifulSoup) -> None:
+    """Enhance code language badges, figure captions, and callout blockquotes in-place."""
+    # Tag <pre> blocks with data-lang for syntax highlighting & language badge.
+    for pre in soup.find_all("pre"):
+        code = pre.find("code")
+        if code:
+            for cls in code.get("class") or []:
+                lang = cls[9:] if cls.startswith("language-") else cls
+                if lang and lang not in ("codehilite", "highlight") and lang.replace("-", "").replace("+", "").isalnum():
+                    pre["data-lang"] = lang.lower()
+                    break
+
+    # Attach italicized / "Figure N..." caption paragraphs directly inside their preceding <figure>.
+    for fig in list(soup.find_all("figure")):
+        if fig.find("figcaption"):
+            continue
+        sib = fig.find_next_sibling()
+        if sib is None or sib.name != "p":
+            continue
+        non_ws = [c for c in sib.children if not (isinstance(c, NavigableString) and not str(c).strip())]
+        sib_text = _normalize_whitespace(sib.get_text(" ", strip=True))
+        is_only_em = len(non_ws) == 1 and getattr(non_ws[0], "name", None) in ("em", "i")
+        if is_only_em or (sib_text and len(sib_text) <= 260 and _CAPTION_PREFIX_RE.match(sib_text)):
+            sib.name = "figcaption"
+            fig.append(sib.extract())
+
+    # Tag callout blockquotes (Note / Tip / Warning / Caution / Important).
+    for bq in soup.find_all("blockquote"):
+        first_strong = bq.find(["strong", "b"])
+        if not first_strong:
+            continue
+        m = _CALLOUT_PREFIX_RE.match(_normalize_whitespace(first_strong.get_text(" ", strip=True)))
+        if not m:
+            continue
+        kind = m.group(1).lower()
+        if kind in ("warning", "caution"):
+            cls = "callout-warning"
+        elif kind in ("tip", "hint"):
+            cls = "callout-tip"
+        else:
+            cls = "callout-note"
+        existing = list(bq.get("class") or [])
+        if cls not in existing:
+            bq["class"] = existing + [cls]
+
+
+def _wrap_soup_to_chapter(
     chapter_id: int,
     title: str,
-    items: list[tuple[str, str]],
+    soup: BeautifulSoup,
+    include_header: bool = True,
 ) -> Chapter:
-    """Build a Chapter from ordered (kind, payload) items."""
+    """Wrap readable words in clickable spans while skipping code/math blocks and building TTS sentences."""
+    _decorate_soup(soup)
+
     sentences: list[Sentence] = []
-    blocks: list[ContentBlock] = []
     word_id = 0
     sentence_id = 0
     para_idx = 0
 
-    for kind, payload in items:
-        if kind == "image":
-            blocks.append(ContentBlock(kind="image", media_id=payload))
+    for tag in soup.find_all(_BLOCK_TAGS):
+        if tag.find(_BLOCK_TAGS) or tag.find_parent("pre"):
+            continue
+        if tag.name == "p":
+            non_ws = [
+                c for c in tag.children
+                if not (isinstance(c, NavigableString) and not str(c).strip())
+            ]
+            if len(non_ws) == 1 and getattr(non_ws[0], "name", None) == "code":
+                continue
+
+        text_parts = [
+            str(node)
+            for node in tag.descendants
+            if isinstance(node, NavigableString) and not _is_skipped_text_node(node)
+        ]
+        raw_text = _normalize_whitespace(" ".join(text_parts))
+        if not raw_text or not any(ch.isalnum() for ch in raw_text):
             continue
 
-        sent_texts = _split_into_sentences(payload)
+        sent_texts = _split_into_sentences(raw_text)
         if not sent_texts:
             continue
 
-        for sent_text in sent_texts:
-            tokens = sent_text.split()
+        token_queue: list[tuple[int, int]] = []
+        for s_text in sent_texts:
+            tokens = s_text.split()
             if not tokens:
                 continue
             words = [
                 Word(word_id=word_id + i, sentence_id=sentence_id, text=tok)
                 for i, tok in enumerate(tokens)
             ]
+            for w in words:
+                token_queue.append((w.word_id, sentence_id))
             word_id += len(words)
             sentences.append(
                 Sentence(
@@ -373,17 +460,80 @@ def _build_chapter_from_items(
                 )
             )
             sentence_id += 1
-
-        blocks.append(ContentBlock(kind=kind, paragraph_index=para_idx))
         para_idx += 1
 
+        q_idx = 0
+        for text_node in list(tag.descendants):
+            if not isinstance(text_node, NavigableString) or _is_skipped_text_node(text_node):
+                continue
+            src = str(text_node)
+            if not src.strip():
+                continue
+            parts: list[NavigableString | object] = []
+            last = 0
+            for m in _WORD_TOKEN_RE.finditer(src):
+                if m.start() > last:
+                    parts.append(NavigableString(src[last : m.start()]))
+                tok = m.group(0)
+                if q_idx < len(token_queue):
+                    wid, _sid = token_queue[q_idx]
+                    q_idx += 1
+                    span = soup.new_tag("span", id=f"w{chapter_id}-{wid}", attrs={"class": "w"})
+                    span.string = tok
+                    parts.append(span)
+                else:
+                    parts.append(NavigableString(tok))
+                last = m.end()
+            if last < len(src):
+                parts.append(NavigableString(src[last:]))
+            text_node.replace_with(*parts)
+
+    header_html = f'<h1 class="reader-chapter-title">{html.escape(title)}</h1>\n' if include_header else ""
     return Chapter(
         chapter_id=chapter_id,
         title=title,
         sentences=sentences,
-        blocks=blocks,
         is_parsed=True,
+        rendered_html=f"{header_html}{soup}",
     )
+
+
+def _protect_markdown_math(md: str) -> tuple[str, dict[str, str]]:
+    """Protect $$...$$ and $...$ math outside code blocks so markdown2 doesn't mangle LaTeX."""
+    math_slots: dict[str, str] = {}
+
+    def _stash(raw: str, is_display: bool) -> str:
+        key = f"MINREADERMATH{len(math_slots)}END"
+        escaped = html.escape(raw)
+        if is_display:
+            math_slots[key] = f'\n\n<div class="reader-math">$${escaped}$$</div>\n\n'
+        else:
+            math_slots[key] = f'<span class="reader-inline-math">${escaped}$</span>'
+        return key
+
+    # Split around fenced code blocks so $ inside code is untouched.
+    segments = re.split(r"(```.*?```)", md, flags=re.DOTALL)
+    out_segments: list[str] = []
+    for idx, seg in enumerate(segments):
+        if idx % 2 == 1:
+            out_segments.append(seg)
+            continue
+        seg = _DISPLAY_MATH_RE.sub(lambda m: _stash(m.group(1).strip(), True), seg)
+        # Split around inline `code` spans before matching inline $...$.
+        inline_parts = re.split(r"(`[^`\n]+`)", seg)
+        for j, part in enumerate(inline_parts):
+            if j % 2 == 1:
+                continue
+
+            def _sub_inline(m: re.Match) -> str:
+                inner = m.group(1)
+                if _CURRENCY_RE.match(inner):
+                    return m.group(0)
+                return _stash(inner, False)
+
+            inline_parts[j] = _INLINE_MATH_RE.sub(_sub_inline, part)
+        out_segments.append("".join(inline_parts))
+    return "".join(out_segments), math_slots
 
 
 def _build_chapter_from_markdown(
@@ -392,22 +542,26 @@ def _build_chapter_from_markdown(
     md_text: str,
     img_items: list[tuple[str, str]],
 ) -> Chapter:
-    """Convert VLM Markdown to HTML via markdown2, inject figures, and wrap words for 60fps TTS highlighting."""
+    """Convert LLM Markdown to HTML via markdown2, inject figures & math, and wrap words for 60fps TTS."""
     cleaned_md = (md_text or "").strip()
     outer_fence = _OUTER_FENCE_RE.match(cleaned_md)
     if outer_fence:
         cleaned_md = outer_fence.group(1).strip()
 
     # Ensure fenced code blocks have blank lines around them (markdown2 requires a blank line before ```),
-    # and prevent un-fenced Python REPL prompts ('>>>') from being parsed as triple-nested blockquotes.
+    # capture each fence's language for data-lang badges, and escape un-fenced Python REPL prompts ('>>>').
     fixed_lines: list[str] = []
+    fence_langs: list[str] = []
     in_fence = False
     for ln in cleaned_md.splitlines():
-        if ln.strip().startswith("```"):
+        stripped = ln.strip()
+        if stripped.startswith("```"):
             if not in_fence:
                 if fixed_lines and fixed_lines[-1].strip() != "":
                     fixed_lines.append("")
                 fixed_lines.append(ln)
+                lang_tok = stripped[3:].strip().split()[:1]
+                fence_langs.append(lang_tok[0].lower() if lang_tok else "")
                 in_fence = True
             else:
                 fixed_lines.append(ln)
@@ -435,7 +589,6 @@ def _build_chapter_from_markdown(
         )
 
     md_with_figs = _FIGURE_MARKER_RE.sub(_replace_figure, cleaned_md)
-    # Append any extracted images that weren't placed by a [[FIGURE]] marker.
     leftovers = "".join(
         f'\n\n<figure class="reader-figure">'
         f'<img src="/api/media/{html.escape(mid)}" alt="Document figure" loading="lazy" />'
@@ -443,105 +596,19 @@ def _build_chapter_from_markdown(
         for _k, mid in img_iter
     )
 
+    protected_md, math_slots = _protect_markdown_math(md_with_figs + leftovers)
     raw_html = markdown2.markdown(
-        md_with_figs + leftovers,
-        extras=["fenced-code-blocks", "tables"],
+        protected_md,
+        extras=["fenced-code-blocks", "tables", "strike", "footnotes", "task_list"],
     )
+    for key, math_html in math_slots.items():
+        raw_html = raw_html.replace(f"<p>{key}</p>", math_html).replace(key, math_html)
+
     soup = BeautifulSoup(raw_html, "html.parser")
-
-    sentences: list[Sentence] = []
-    word_id = 0
-    sentence_id = 0
-    para_idx = 0
-
-    for tag in soup.find_all(_BLOCK_TAGS):
-        # Skip outer containers (e.g. <blockquote> or <li>) that wrap inner block tags (<p>, <ul>, etc.).
-        if tag.find(_BLOCK_TAGS) or tag.find_parent("pre"):
-            continue
-        # Skip standalone code-only paragraphs (e.g. <p><code>...</code></p>).
-        if tag.name == "p":
-            non_ws = [
-                c for c in tag.children
-                if not (isinstance(c, NavigableString) and not str(c).strip())
-            ]
-            if len(non_ws) == 1 and getattr(non_ws[0], "name", None) == "code":
-                continue
-
-        # Extract text excluding any nested <pre> code blocks (e.g. inside <li> or <blockquote>).
-        text_parts = [
-            str(node)
-            for node in tag.descendants
-            if isinstance(node, NavigableString) and not node.find_parent("pre")
-        ]
-        raw_text = _normalize_whitespace(" ".join(text_parts))
-        if not raw_text or not any(ch.isalnum() for ch in raw_text):
-            continue
-
-        sent_texts = _split_into_sentences(raw_text)
-        if not sent_texts:
-            continue
-
-        # Build Sentence & Word objects for this block and keep a queue of (word_id, sentence_id) pairs.
-        token_queue: list[tuple[int, int]] = []
-        for s_text in sent_texts:
-            tokens = s_text.split()
-            if not tokens:
-                continue
-            words = [
-                Word(word_id=word_id + i, sentence_id=sentence_id, text=tok)
-                for i, tok in enumerate(tokens)
-            ]
-            for w in words:
-                token_queue.append((w.word_id, sentence_id))
-            word_id += len(words)
-            sentences.append(
-                Sentence(
-                    sentence_id=sentence_id,
-                    chapter_id=chapter_id,
-                    text=" ".join(tokens),
-                    words=words,
-                    paragraph_index=para_idx,
-                )
-            )
-            sentence_id += 1
-        para_idx += 1
-
-        # Wrap every non-whitespace token inside this block's text nodes in a clickable span,
-        # preserving all inline Markdown formatting (<strong>, <em>, <code>, <a>, etc.).
-        q_idx = 0
-        for text_node in list(tag.descendants):
-            if not isinstance(text_node, NavigableString) or text_node.find_parent("pre"):
-                continue
-            src = str(text_node)
-            if not src.strip():
-                continue
-            parts: list[NavigableString | object] = []
-            last = 0
-            for m in _WORD_TOKEN_RE.finditer(src):
-                if m.start() > last:
-                    parts.append(NavigableString(src[last : m.start()]))
-                tok = m.group(0)
-                if q_idx < len(token_queue):
-                    wid, _sid = token_queue[q_idx]
-                    q_idx += 1
-                    span = soup.new_tag("span", id=f"w{chapter_id}-{wid}", attrs={"class": "w"})
-                    span.string = tok
-                    parts.append(span)
-                else:
-                    parts.append(NavigableString(tok))
-                last = m.end()
-            if last < len(src):
-                parts.append(NavigableString(src[last:]))
-            text_node.replace_with(*parts)
-
-    rendered = f'<h1 class="reader-chapter-title">{html.escape(title)}</h1>\n{soup}'
-    return Chapter(
-        chapter_id=chapter_id,
-        title=title,
-        sentences=sentences,
-        is_parsed=True,
-        rendered_html=rendered,
-    )
+    for pre, lang in zip(soup.find_all("pre"), fence_langs):
+        if lang and not pre.get("data-lang") and lang.replace("-", "").replace("+", "").isalnum():
+            pre["data-lang"] = lang
+    return _wrap_soup_to_chapter(chapter_id, title, soup)
 
 
 def _chat_completions_url(base_url: str) -> str:
@@ -612,7 +679,8 @@ async def _llm_parse_page_async(
         "- Merge wrapped prose lines and de-hyphenate split words into smooth sentences.\n"
         "- Use Markdown headings (`#` for chapter titles, `##` for major sections, `###` for subsections) for every heading—never leave headings as plain paragraphs.\n"
         "- Preserve **bold**, *italic*, inline `code` (for commands, filenames, keys, and identifiers), lists, tables, and `>` blockquotes for NOTE/TIP/WARNING callout boxes.\n"
-        "- Always wrap code snippets and terminal sessions (including `>>>` Python prompts and `C:\\>` commands) in fenced ``` code blocks.\n"
+        "- Always wrap code snippets and terminal sessions (including `>>>` Python prompts and `C:\\>` commands) in fenced ``` code blocks (with language name when obvious, e.g. ```python).\n"
+        "- Use LaTeX math ($...$ inline, $$...$$ display) for mathematical equations and formulas.\n"
         "- Omit running page headers, footers, standalone page numbers, and Table of Contents dot-leaders (`. . .`).\n"
         f"- {translate_clause}\n"
         "- If the page is blank, output an empty string.\n"
@@ -773,10 +841,13 @@ def _extract_page_images(
     book: Book,
     page_idx: int,
 ) -> list[tuple[str, str]]:
-    """Extract browser-compatible RGB PNG images from a PDF page, ordered top-to-bottom."""
+    """Extract raster images AND vector diagrams/charts from a PDF page, ordered top-to-bottom."""
     positioned: list[tuple[float, float, str]] = []
+    raster_rects: list[pymupdf.Rect] = []
     seen_xrefs: set[int] = set()
     pic_counter = 0
+
+    # 1. Embedded raster images
     for img_info in page.get_images(full=True):
         xref = img_info[0]
         smask = img_info[1] if len(img_info) > 1 else 0
@@ -796,6 +867,8 @@ def _extract_page_images(
         except Exception:
             continue
         rects = page.get_image_rects(xref)
+        if rects:
+            raster_rects.extend(rects)
         y0 = rects[0].y0 if rects else float(pic_counter)
         x0 = rects[0].x0 if rects else 0.0
         media_id = f"{book.book_id[:12]}-p{page_idx + 1}-img{pic_counter}"
@@ -808,6 +881,57 @@ def _extract_page_images(
                 alt=f"Page {page_idx + 1} figure {pic_counter}",
             )
         positioned.append((y0, x0, media_id))
+
+    # 2. Vector diagrams / charts via PyMuPDF drawing clustering (skips rules, borders, and dense text boxes)
+    try:
+        drawings = page.get_drawings()
+        clusters = page.cluster_drawings(drawings=drawings, x_tolerance=8, y_tolerance=8) if drawings else []
+    except Exception:
+        drawings = []
+        clusters = []
+
+    pw, ph = page.rect.width, page.rect.height
+    for rect in clusters:
+        if rect.width < 90 or rect.height < 70:
+            continue
+        if rect.width > pw * 0.94 and rect.height > ph * 0.90:
+            continue
+        # Skip clusters overlapping an already-extracted raster image.
+        overlaps_raster = False
+        for r in raster_rects:
+            inter = rect & r
+            if not inter.is_empty:
+                inter_area = inter.get_area()
+                min_area = min(rect.get_area(), r.get_area())
+                if min_area > 0 and inter_area / min_area > 0.45:
+                    overlaps_raster = True
+                    break
+        if overlaps_raster:
+            continue
+        # Require enough vector paths to be a diagram/chart (filters out 1-4 path callout/code box frames).
+        path_count = sum(1 for d in drawings if d.get("rect") and not (rect & d["rect"]).is_empty)
+        if path_count < 6:
+            continue
+        # Skip dense prose/table boxes (diagrams have sparse labels relative to area).
+        clip_text = page.get_text("text", clip=rect).strip()
+        if rect.get_area() > 0 and (len(clip_text) / rect.get_area()) > 0.006:
+            continue
+        try:
+            pad_rect = (rect + (-4, -4, 4, 4)) & page.rect
+            png_bytes = page.get_pixmap(dpi=150, clip=pad_rect, alpha=False).tobytes("png")
+        except Exception:
+            continue
+        media_id = f"{book.book_id[:12]}-p{page_idx + 1}-vec{pic_counter}"
+        pic_counter += 1
+        with _cache_write_lock:
+            book.media[media_id] = MediaItem(
+                media_id=media_id,
+                mime_type="image/png",
+                data=png_bytes,
+                alt=f"Page {page_idx + 1} diagram {pic_counter}",
+            )
+        positioned.append((rect.y0, rect.x0, media_id))
+
     positioned.sort(key=lambda t: (t[0], t[1]))
     return [("image", mid) for _y0, _x0, mid in positioned]
 
@@ -873,15 +997,14 @@ async def parse_pdf_page_async(
         return chapter
 
 
-def _extract_epub_items(
+def _prepare_epub_soup(
     html_bytes: bytes,
     item_href: str,
     href_to_media_id: dict[str, str],
-) -> tuple[str | None, list[tuple[str, str]]]:
-    """Extract heading title and ordered (kind, payload) items including inline images."""
+) -> tuple[str | None, BeautifulSoup, bool]:
+    """Sanitize EPUB chapter HTML while preserving rich formatting (bold, italic, code, lists, tables, figures)."""
     soup = BeautifulSoup(html_bytes, "html.parser")
-
-    for tag in soup(["script", "style", "nav", "noscript"]):
+    for tag in soup(list(_EPUB_DROP_TAGS)):
         tag.decompose()
 
     heading_title: str | None = None
@@ -907,33 +1030,54 @@ def _extract_epub_items(
         )
 
     body = soup.body or soup
-    items: list[tuple[str, str]] = []
-    tags = body.find_all(["h1", "h2", "h3", "h4", "p", "blockquote", "li", "img", "image"])
+    has_media = False
+    for img in list(body.find_all(["img", "image"])):
+        src = img.get("src") or img.get("xlink:href") or img.get("href")
+        mid = _resolve_img(src)
+        if not mid:
+            img.decompose()
+            continue
+        has_media = True
+        new_img = soup.new_tag(
+            "img",
+            src=f"/api/media/{mid}",
+            alt=str(img.get("alt") or "Book figure"),
+            loading="lazy",
+        )
+        if img.find_parent("figure"):
+            img.replace_with(new_img)
+        else:
+            fig = soup.new_tag("figure", attrs={"class": "reader-figure"})
+            fig.append(new_img)
+            svg_parent = img.find_parent("svg")
+            (svg_parent or img).replace_with(fig)
 
-    if tags:
-        for tag in tags:
-            if tag.name in ("img", "image"):
-                src = tag.get("src") or tag.get("xlink:href") or tag.get("href")
-                mid = _resolve_img(src)
-                if mid:
-                    items.append(("image", mid))
-                continue
+    for tag in body.find_all(True):
+        if tag.name == "figure":
+            tag["class"] = ["reader-figure"]
+            for attr in list(tag.attrs):
+                if attr != "class":
+                    del tag.attrs[attr]
+            continue
+        if tag.name == "code":
+            # Keep language-* class for syntax highlighting, drop publisher layout classes.
+            langs = [c for c in (tag.get("class") or []) if c.startswith("language-")]
+            tag.attrs = {"class": langs} if langs else {}
+            continue
+        for attr in list(tag.attrs):
+            if attr in _EPUB_STRIP_ATTRS or attr.startswith("on") or attr.startswith("epub:"):
+                del tag.attrs[attr]
 
-            if tag.name in ("blockquote", "li") and tag.find("p"):
-                continue
+    # Convert leaf <div> blocks containing bare prose (common in older EPUBs) into <p> so TTS wraps them.
+    for div in body.find_all("div"):
+        if not div.find(_BLOCK_TAGS) and not div.find(["pre", "figure", "table", "ul", "ol", "div"]):
+            if _normalize_whitespace(div.get_text(" ", strip=True)):
+                div.name = "p"
 
-            text = _normalize_whitespace(tag.get_text(" ", strip=True))
-            if text:
-                kind = "heading" if tag.name in ("h1", "h2", "h3", "h4") else "paragraph"
-                items.append((kind, text))
-    else:
-        raw = body.get_text("\n", strip=True)
-        for line in raw.splitlines():
-            text = _normalize_whitespace(line)
-            if text:
-                items.append(("paragraph", text))
-
-    return heading_title, items
+    # Unwrap outer <body> so rendered_html only contains clean inner HTML.
+    body_soup = BeautifulSoup("".join(str(c) for c in body.contents), "html.parser")
+    has_content = has_media or bool(_normalize_whitespace(body_soup.get_text(" ", strip=True)))
+    return heading_title, body_soup, has_content
 
 
 def parse_epub(path: str | Path, book_id: str | None = None) -> Book:
@@ -993,10 +1137,10 @@ def parse_epub(path: str | Path, book_id: str | None = None) -> Book:
     chapter_id = 0
     for item in ordered_items:
         item_name = item.get_name()
-        heading_title, content_items = _extract_epub_items(
+        heading_title, body_soup, has_content = _prepare_epub_soup(
             item.get_content(), item_name, href_to_media_id
         )
-        if not content_items:
+        if not has_content:
             continue
 
         chap_title = (
@@ -1005,8 +1149,14 @@ def parse_epub(path: str | Path, book_id: str | None = None) -> Book:
             or heading_title
             or f"Chapter {chapter_id + 1}"
         )
-        chapter = _build_chapter_from_items(chapter_id, chap_title, content_items)
-        if chapter.sentences or chapter.blocks:
+        # Avoid repeating the chapter title if the EPUB already starts with a matching heading.
+        first_h = body_soup.find(["h1", "h2"])
+        include_header = not (
+            first_h is not None
+            and _normalize_whitespace(first_h.get_text(" ", strip=True)).lower() == chap_title.lower()
+        )
+        chapter = _wrap_soup_to_chapter(chapter_id, chap_title, body_soup, include_header=include_header)
+        if chapter.sentences or chapter.rendered_html.strip():
             chapters.append(chapter)
             chapter_id += 1
 

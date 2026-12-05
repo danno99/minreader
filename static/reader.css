@@ -483,7 +483,7 @@ html, body {
 }
 
 .reader-figure {
-  margin: 1.6em auto 0.6em auto;
+  margin: 1.65em auto 1.4em auto;
   text-align: center;
 }
 
@@ -493,7 +493,18 @@ html, body {
   border-radius: 8px;
   display: block;
   margin: 0 auto;
-  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.10);
+  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.14);
+}
+
+.reader-figure figcaption {
+  font-size: 0.84em;
+  line-height: 1.48;
+  font-style: italic;
+  color: var(--text-secondary);
+  text-align: center;
+  margin: 0.55em auto 0 auto;
+  max-width: 58ch;
+  text-indent: 0 !important;
 }
 
 .reader-canvas p {
@@ -542,10 +553,11 @@ html, body {
 }
 
 .reader-canvas pre {
+  position: relative;
   background-color: var(--bg-surface);
   border: 1px solid var(--border-subtle);
   border-radius: 10px;
-  padding: 0.9rem 1.1rem;
+  padding: 0.95rem 1.1rem;
   margin: 1.1em 0 1.4em 0;
   overflow-x: auto;
   font-family: "JetBrains Mono", "Fira Code", "Liberation Mono", ui-monospace, monospace;
@@ -556,25 +568,150 @@ html, body {
   white-space: pre;
 }
 
+.reader-canvas pre[data-lang] {
+  padding-top: 1.65rem;
+}
+
+.reader-canvas pre[data-lang]::before {
+  content: attr(data-lang);
+  position: absolute;
+  top: 0.35rem;
+  right: 0.65rem;
+  font-size: 0.66rem;
+  font-weight: 600;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--text-secondary);
+  opacity: 0.72;
+  pointer-events: none;
+}
+
 .reader-canvas pre code {
   background: transparent;
   padding: 0;
   font-size: inherit;
 }
 
+/* Theme-aware syntax highlighting tokens */
+.hl-kw  { color: var(--accent); font-weight: 600; }
+.hl-str { color: #86efac; }
+.hl-cmt { color: var(--text-secondary); font-style: italic; opacity: 0.78; }
+.hl-num { color: #f472b6; }
+.hl-fn  { color: #7dd3fc; }
+.hl-dec { color: #c4b5fd; }
+
+[data-theme="light"] .hl-str,
+[data-theme="sepia"] .hl-str,
+[data-theme="gruvbox-light"] .hl-str,
+[data-theme="catppuccin-latte"] .hl-str,
+[data-theme="solarized-light"] .hl-str { color: #15803d; }
+
+[data-theme="light"] .hl-num,
+[data-theme="sepia"] .hl-num,
+[data-theme="gruvbox-light"] .hl-num,
+[data-theme="catppuccin-latte"] .hl-num,
+[data-theme="solarized-light"] .hl-num { color: #be185d; }
+
+[data-theme="light"] .hl-fn,
+[data-theme="sepia"] .hl-fn,
+[data-theme="gruvbox-light"] .hl-fn,
+[data-theme="catppuccin-latte"] .hl-fn,
+[data-theme="solarized-light"] .hl-fn { color: #0369a1; }
+
+[data-theme="light"] .hl-dec,
+[data-theme="sepia"] .hl-dec,
+[data-theme="gruvbox-light"] .hl-dec,
+[data-theme="catppuccin-latte"] .hl-dec,
+[data-theme="solarized-light"] .hl-dec { color: #6d28d9; }
+
 .reader-canvas blockquote {
   background-color: var(--bg-pill);
   border-left: 3px solid var(--accent);
   border-radius: 0 10px 10px 0;
-  padding: 0.75rem 1.05rem;
-  margin: 1.1em 0 1.4em 0;
+  padding: 0.8rem 1.1rem;
+  margin: 1.15em 0 1.4em 0;
   font-style: italic;
   color: var(--text-primary);
   text-indent: 0 !important;
 }
 
+.reader-canvas blockquote.callout-note,
+.reader-canvas blockquote.callout-tip,
+.reader-canvas blockquote.callout-warning {
+  font-style: normal;
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-left-width: 3.5px;
+}
+
+.reader-canvas blockquote.callout-note { border-left-color: var(--accent); }
+.reader-canvas blockquote.callout-tip { border-left-color: #22c55e; }
+.reader-canvas blockquote.callout-warning { border-left-color: #ef4444; }
+
 .reader-canvas blockquote p:last-child {
   margin-bottom: 0;
+}
+
+.reader-canvas hr {
+  border: none;
+  border-top: 1px solid var(--border-subtle);
+  margin: 1.8em auto;
+  width: 60%;
+}
+
+.reader-canvas kbd {
+  font-family: "JetBrains Mono", "Fira Code", ui-monospace, monospace;
+  font-size: 0.78em;
+  padding: 0.1em 0.42em;
+  border-radius: 5px;
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  box-shadow: 0 1px 0 var(--border-subtle);
+}
+
+.reader-canvas sup,
+.reader-canvas sub {
+  font-size: 0.72em;
+  line-height: 0;
+}
+
+.reader-canvas del,
+.reader-canvas s {
+  opacity: 0.65;
+}
+
+.reader-canvas dl {
+  margin: 1em 0 1.3em 0;
+}
+
+.reader-canvas dt {
+  font-weight: 650;
+  margin-top: 0.7em;
+}
+
+.reader-canvas dd {
+  margin: 0.2em 0 0.5em 1.4em;
+  color: var(--text-primary);
+}
+
+.reader-math {
+  margin: 1.25em 0;
+  overflow-x: auto;
+  text-align: center;
+  padding: 0.35rem 0;
+}
+
+.reader-inline-math {
+  display: inline-block;
+  padding: 0 0.08em;
+}
+
+.reader-canvas .footnotes {
+  margin-top: 2em;
+  padding-top: 0.85em;
+  border-top: 1px solid var(--border-subtle);
+  font-size: 0.86em;
+  color: var(--text-secondary);
 }
 
 .reader-canvas table {

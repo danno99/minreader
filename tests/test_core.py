@@ -133,11 +133,27 @@ class TestCore(unittest.TestCase):
         )
 
     def test_markdown_compact_spans_and_skips_code_blocks(self) -> None:
-        md = "Hello world.\n\n```python\nprint('skip me')\n```\n\nNext line."
-        ch = reader_parser._build_chapter_from_markdown(0, "Page 1", md, [])
+        md = (
+            "Costs $100 and $200, while $x_1 + x_2$ is math.\n\n"
+            "$$E = mc^2$$\n\n"
+            "```python\nprint('skip me')\n```\n\n"
+            "> **Note:** Keep this clean.\n\n"
+            "[[FIGURE]]\n\n"
+            "*Figure 1. Architecture overview.*\n\n"
+            "Next line."
+        )
+        ch = reader_parser._build_chapter_from_markdown(0, "Page 1", md, [("image", "fig-1")])
         texts = [s.text for s in ch.sentences]
-        self.assertEqual(texts, ["Hello world.", "Next line."])
-        self.assertIn('<span class="w" id="w0-0">Hello</span>', ch.rendered_html)
+        self.assertIn("Costs $100 and $200, while is math.", texts)
+        self.assertIn("Next line.", texts)
+        self.assertFalse(any("skip me" in t for t in texts))
+        self.assertFalse(any("mc^2" in t for t in texts))
+        self.assertIn('<span class="w" id="w0-0">Costs</span>', ch.rendered_html)
+        self.assertIn('data-lang="python"', ch.rendered_html)
+        self.assertIn('class="callout-note"', ch.rendered_html)
+        self.assertIn("<figcaption>", ch.rendered_html)
+        self.assertIn('class="reader-math"', ch.rendered_html)
+        self.assertIn('class="reader-inline-math"', ch.rendered_html)
         self.assertNotIn("data-chapter", ch.rendered_html)
 
     def test_external_media_and_language_scoped_cache(self) -> None:
