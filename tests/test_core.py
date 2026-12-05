@@ -179,6 +179,47 @@ class TestCore(unittest.TestCase):
                 self.assertIsNotNone(loaded)
                 self.assertEqual(loaded.media[media.media_id].data, b"\x89PNG\r\n\x1a\nexternal-bytes")
 
+    def test_library_meta_source_pdf_cleanup_and_delete(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            books_dir = pathlib.Path(tmpdir) / "books"
+            doc = pymupdf.open()
+            for i in range(2):
+                page = doc.new_page()
+                page.insert_text((72, 72), f"Page {i + 1}")
+            pdf_bytes = doc.tobytes()
+            doc.close()
+
+            with patch.object(reader_parser, "CACHE_BOOKS_DIR", books_dir):
+                book, from_cache = reader_parser.parse_book_bytes(pdf_bytes, "test.pdf")
+                self.assertFalse(from_cache)
+                src_pdf = reader_parser.book_source_pdf_path(book.book_id)
+                self.assertTrue(src_pdf.exists())
+                self.assertTrue((books_dir / book.book_id / "meta.json").exists())
+
+                # Reopening partial PDF from cache loads source.pdf automatically.
+                reopened = reader_parser.load_cached_book(book.book_id)
+                self.assertIsNotNone(reopened)
+                self.assertEqual(reopened.pdf_bytes, pdf_bytes)
+
+                # Library listing reports parsed progress cleanly.
+                listed = reader_parser.list_cached_books()
+                self.assertEqual(len(listed), 1)
+                self.assertEqual(listed[0]["parsed_chapters"], 0)
+                self.assertEqual(listed[0]["total_chapters"], 2)
+
+                # Once 100% parsed, saving deletes source.pdf automatically.
+                for ch in book.chapters:
+                    ch.is_parsed = True
+                reader_parser.save_cached_book(book)
+                self.assertFalse(src_pdf.exists())
+                self.assertEqual(reader_parser.list_cached_books()[0]["parsed_chapters"], 2)
+
+                # Deleting cancels pending debounced saves and removes the folder.
+                reader_parser.schedule_save_cached_book(book, delay=10.0)
+                reader_parser.delete_cached_book(book.book_id)
+                self.assertFalse((books_dir / book.book_id).exists())
+                self.assertEqual(reader_parser.list_cached_books(), [])
+
 
 if __name__ == "__main__":
     unittest.main()

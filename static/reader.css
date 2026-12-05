@@ -671,13 +671,6 @@ html, body {
   overflow: hidden;
 }
 
-.sidebar-card {
-  background-color: var(--bg-surface);
-  border: 1px solid var(--border-subtle);
-  border-radius: 12px;
-  padding: 0.75rem;
-}
-
 .sidebar-scroll {
   flex: 1 1 auto;
   overflow-y: auto;
@@ -771,6 +764,12 @@ html, body {
 .theme-menu {
   width: 356px;
   max-height: 72vh;
+  overflow-y: auto;
+}
+
+.settings-menu {
+  width: 320px;
+  max-height: 82vh;
   overflow-y: auto;
 }
 
@@ -1211,4 +1210,170 @@ html, body {
 
 [data-focus="1"]:not(.focus-peek) .page-nav-zone:hover .page-nav-triangle {
   opacity: 0.95;
+}
+
+/* Library landing page */
+.library-view {
+  width: 100%;
+  max-width: 1020px;
+  margin: 0 auto;
+  padding: clamp(1.5rem, 4vh, 2.75rem) clamp(1rem, 3vw, 2rem) 4rem;
+  gap: 1.25rem;
+}
+
+.library-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+  gap: 1rem;
+  width: 100%;
+}
+
+.library-card {
+  display: flex;
+  align-items: stretch;
+  gap: 0.9rem;
+  padding: 0.85rem;
+  border-radius: 14px;
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  cursor: pointer;
+  transition: transform 150ms ease, border-color 150ms ease, box-shadow 150ms ease;
+}
+
+.library-card:hover {
+  transform: translateY(-2px);
+  border-color: var(--highlight-ring);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.26);
+}
+
+.library-cover {
+  flex: 0 0 68px;
+  width: 68px;
+  height: 102px;
+  border-radius: 8px;
+  overflow: hidden;
+  border: 1px solid var(--border-subtle);
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.22);
+  background-color: var(--bg-pill);
+}
+
+.library-cover-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+  transition: transform 200ms ease;
+}
+
+.library-card:hover .library-cover-img {
+  transform: scale(1.04);
+}
+
+.library-cover-placeholder {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  background: linear-gradient(145deg, var(--highlight-bg), transparent 75%);
+  border-left: 3px solid var(--accent);
+  color: var(--text-secondary);
+}
+
+.library-cover-fmt {
+  font-size: 0.6rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  opacity: 0.7;
+}
+
+.library-card-body {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+
+.library-badge {
+  font-size: 0.64rem;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  padding: 1px 7px;
+  border-radius: 999px;
+  color: var(--accent);
+  background-color: var(--highlight-bg);
+}
+
+.library-status-pill {
+  font-size: 0.64rem;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 999px;
+  color: var(--text-secondary);
+  background-color: var(--bg-pill);
+  border: 1px solid var(--border-subtle);
+}
+
+.library-status-pill.is-done {
+  color: var(--accent);
+  border-color: var(--highlight-ring);
+}
+
+.library-card-title {
+  font-size: 0.96rem;
+  font-weight: 650;
+  line-height: 1.3;
+  color: var(--text-primary);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.library-card-author {
+  font-size: 0.78rem;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.library-card-footer {
+  margin-top: auto;
+  padding-top: 0.35rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+}
+
+.library-delete-btn {
+  color: var(--text-secondary) !important;
+  opacity: 0.5;
+  transition: opacity 120ms ease, color 120ms ease;
+}
+
+.library-card:hover .library-delete-btn {
+  opacity: 0.9;
+}
+
+.library-delete-btn:hover {
+  color: var(--accent) !important;
+  opacity: 1;
+}
+
+.library-progress-track {
+  width: 100%;
+  height: 3px;
+  border-radius: 999px;
+  background-color: var(--bg-pill);
+  overflow: hidden;
+}
+
+.library-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background-color: var(--accent);
 }

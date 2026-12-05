@@ -118,12 +118,14 @@ class ContentBlock:
     alt: str = ""
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "kind": self.kind,
-            "paragraph_index": self.paragraph_index,
-            "media_id": self.media_id,
-            "alt": self.alt,
-        }
+        d: dict[str, Any] = {"kind": self.kind}
+        if self.paragraph_index is not None:
+            d["paragraph_index"] = self.paragraph_index
+        if self.media_id is not None:
+            d["media_id"] = self.media_id
+        if self.alt:
+            d["alt"] = self.alt
+        return d
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> ContentBlock:
@@ -167,15 +169,21 @@ class Chapter:
         return None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        d: dict[str, Any] = {
             "chapter_id": self.chapter_id,
             "title": self.title,
-            "sentences": [s.to_dict() for s in self.sentences],
-            "blocks": [b.to_dict() for b in self.blocks],
-            "is_parsed": self.is_parsed,
-            "group_title": self.group_title,
-            "rendered_html": self.rendered_html,
         }
+        if self.sentences:
+            d["sentences"] = [s.to_dict() for s in self.sentences]
+        if self.blocks:
+            d["blocks"] = [b.to_dict() for b in self.blocks]
+        if not self.is_parsed:
+            d["is_parsed"] = False
+        if self.group_title:
+            d["group_title"] = self.group_title
+        if self.rendered_html:
+            d["rendered_html"] = self.rendered_html
+        return d
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> Chapter:
@@ -202,8 +210,6 @@ class Book:
     pdf_bytes: bytes | None = None  # In-memory only; never written to cache
 
     def to_dict(self, media_dir: Path | None = None) -> dict[str, Any]:
-        if media_dir is not None and self.media:
-            media_dir.mkdir(parents=True, exist_ok=True)
         return {
             "book_id": self.book_id,
             "title": self.title,

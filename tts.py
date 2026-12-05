@@ -29,7 +29,7 @@ CUSTOM_VOICES_DIR = Path(
     os.environ.get("MINREADER_VOICES_DIR", str(CACHE_ROOT / "voices"))
 )
 DEFAULT_HF_TOKEN = os.environ.get("HF_TOKEN", "")
-BUILTIN_VOICES = [
+BUILTIN_VOICES = (
     "alba",
     "marius",
     "javert",
@@ -38,7 +38,8 @@ BUILTIN_VOICES = [
     "cosette",
     "eponine",
     "azelma",
-]
+)
+_BUILTIN_VOICE_SET = frozenset(BUILTIN_VOICES)
 DEFAULT_VOICE = "alba"
 _CUSTOM_VOICE_EXTS = frozenset({".wav", ".mp3", ".flac", ".ogg", ".safetensors"})
 
@@ -78,7 +79,6 @@ class SynthesizedSentence:
     sentence_id: int
     voice: str
     wav_bytes: bytes
-    duration_sec: float
     timings: list[WordTiming]
 
 
@@ -155,7 +155,7 @@ class TTSEngine:
             os.environ["HF_TOKEN"] = tok
         else:
             os.environ.pop("HF_TOKEN", None)
-        with self._load_lock, self._synth_lock:
+        with self._load_lock:
             self._model = None
             self._voice_states.clear()
 
@@ -193,11 +193,11 @@ class TTSEngine:
     def _get_voice_state(self, model: TTSModel, voice: str) -> Any:
         name = voice or DEFAULT_VOICE
         if name not in self._voice_states:
-            if name not in BUILTIN_VOICES and name not in self._custom_voice_paths:
+            if name not in _BUILTIN_VOICE_SET and name not in self._custom_voice_paths:
                 self._scan_custom_voices()
             if name in self._custom_voice_paths:
                 prompt_arg = str(self._custom_voice_paths[name])
-            elif name in BUILTIN_VOICES:
+            elif name in _BUILTIN_VOICE_SET:
                 prompt_arg = name
             else:
                 prompt_arg = DEFAULT_VOICE
@@ -307,7 +307,6 @@ class TTSEngine:
                 sentence_id=sentence.sentence_id,
                 voice=voice,
                 wav_bytes=wav_bytes,
-                duration_sec=duration_sec,
                 timings=timings,
             )
             self._put_cache(result)

@@ -1,7 +1,7 @@
 """Document parser: PDF via OpenAI-compatible multimodal LLM API + PyMuPDF images, EPUB via ebooklib.
 
-Includes SHA-256 parsed-book caching in ~/.cache/minreader/books/{sha256}.json
-(without duplicating source files) and chapter grouping for both EPUB and PDF.
+Includes SHA-256 parsed-book caching in ~/.cache/minreader/books/{sha256}/
+and chapter grouping for both EPUB and PDF.
 """
 
 from __future__ import annotations
@@ -16,8 +16,10 @@ import mimetypes
 import os
 import posixpath
 import re
+import shutil
 import tempfile
 import threading
+import time
 from pathlib import Path
 
 import ebooklib
@@ -33,6 +35,7 @@ DEFAULT_LLM_URL = os.environ.get("MINREADER_LLM_URL", "http://localhost:8080")
 DEFAULT_LLM_MODEL = os.environ.get("MINREADER_LLM_MODEL", "")
 DEFAULT_LLM_API_KEY = os.environ.get("MINREADER_LLM_API_KEY", "")
 DEFAULT_LANGUAGE = "Original"
+PDF_RENDER_DPI = max(72, int(os.environ.get("MINREADER_PDF_DPI", "120")))
 CACHE_BOOKS_DIR = Path(
     os.environ.get("MINREADER_CACHE_DIR", str(CACHE_ROOT / "books"))
 )
@@ -82,6 +85,10 @@ def book_cache_path(sha256_hex: str, target_language: str = DEFAULT_LANGUAGE) ->
     return book_cache_dir(sha256_hex) / f"{_lang_slug(target_language)}.json"
 
 
+def book_source_pdf_path(sha256_hex: str) -> Path:
+    return book_cache_dir(sha256_hex) / "source.pdf"
+
+
 def load_cached_book(sha256_hex: str, target_language: str = DEFAULT_LANGUAGE) -> Book | None:
     """Load a previously parsed Book from ~/.cache/minreader/books/{sha256}/{lang}.json if present."""
     path = book_cache_path(sha256_hex, target_language=target_language)
@@ -89,24 +96,120 @@ def load_cached_book(sha256_hex: str, target_language: str = DEFAULT_LANGUAGE) -
         return None
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-        return Book.from_dict(data, media_dir=book_media_dir(sha256_hex))
+        book = Book.from_dict(data, media_dir=book_media_dir(sha256_hex))
+        if book.source_format == "pdf" and not all(c.is_parsed for c in book.chapters):
+            src_pdf = book_source_pdf_path(sha256_hex)
+            if src_pdf.exists():
+                book.pdf_bytes = src_pdf.read_bytes()
+        return book
     except Exception:
         return None
+
+
+def _atomic_write_json(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+    tmp.replace(path)
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_bytes(data)
+    tmp.replace(path)
+
+
+def _write_book_meta(book: Book) -> None:
+    """Write a tiny meta.json sidecar so the Library landing page loads in milliseconds."""
+    _atomic_write_json(
+        book_cache_dir(book.book_id) / "meta.json",
+        {
+            "book_id": book.book_id,
+            "title": book.title,
+            "source_format": book.source_format,
+            "total_chapters": len(book.chapters),
+            "parsed_chapters": sum(1 for c in book.chapters if c.is_parsed),
+            "updated_at": time.time(),
+        },
+    )
 
 
 def save_cached_book(book: Book, target_language: str = DEFAULT_LANGUAGE) -> Path:
     """Persist a parsed Book to ~/.cache/minreader/books/{sha256}/{lang}.json (thread-safe atomic write)."""
     with _cache_write_lock:
         dest = book_cache_path(book.book_id, target_language=target_language)
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        tmp = dest.with_suffix(".json.tmp")
-        payload = book.to_dict(media_dir=book_media_dir(book.book_id))
-        tmp.write_text(
-            json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
-            encoding="utf-8",
-        )
-        tmp.replace(dest)
+        _atomic_write_json(dest, book.to_dict(media_dir=book_media_dir(book.book_id)))
+        _write_book_meta(book)
+        if book.source_format == "pdf" and book.chapters and all(c.is_parsed for c in book.chapters):
+            book_source_pdf_path(book.book_id).unlink(missing_ok=True)
         return dest
+
+
+def list_cached_books() -> list[dict]:
+    """Return lightweight metadata for all cached books, sorted by most recently updated."""
+    if not CACHE_BOOKS_DIR.exists():
+        return []
+    entries: list[dict] = []
+    for folder in CACHE_BOOKS_DIR.iterdir():
+        if not folder.is_dir():
+            continue
+        meta_path = folder / "meta.json"
+        meta: dict | None = None
+        if meta_path.exists():
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            except Exception:
+                meta = None
+        if meta is None:
+            # Lazily backfill meta.json once for existing cached books.
+            candidates = sorted(
+                p for p in folder.glob("*.json")
+                if p.name not in ("meta.json", "hardcover.json")
+            )
+            if not candidates:
+                continue
+            try:
+                data = json.loads(candidates[0].read_text(encoding="utf-8"))
+                chapters = data.get("chapters") or []
+                meta = {
+                    "book_id": str(data.get("book_id") or folder.name),
+                    "title": str(data.get("title") or folder.name),
+                    "source_format": str(data.get("source_format") or "pdf"),
+                    "total_chapters": len(chapters),
+                    "parsed_chapters": sum(1 for c in chapters if c.get("is_parsed", True)),
+                    "updated_at": candidates[0].stat().st_mtime,
+                }
+                _atomic_write_json(meta_path, meta)
+            except Exception:
+                continue
+        hc_path = folder / "hardcover.json"
+        if hc_path.exists():
+            try:
+                hc = json.loads(hc_path.read_text(encoding="utf-8"))
+                meta["authors"] = str(hc.get("authors") or "")
+                meta["hc_pages"] = hc.get("pages")
+                meta["hc_progress_pages"] = hc.get("progress_pages")
+                meta["hc_status_id"] = hc.get("status_id")
+                meta["cover_url"] = str(hc.get("cover_url") or "")
+            except Exception:
+                pass
+        entries.append(meta)
+    entries.sort(key=lambda m: float(m.get("updated_at") or 0), reverse=True)
+    return entries
+
+
+def delete_cached_book(sha256_hex: str) -> None:
+    """Cancel any pending debounced saves and remove a cached book directory completely."""
+    if not sha256_hex or "/" in sha256_hex or "\\" in sha256_hex or ".." in sha256_hex:
+        return
+    with _pending_saves_lock:
+        for key in [k for k in _pending_saves if k[0] == sha256_hex]:
+            _b, _lang, timer = _pending_saves.pop(key)
+            timer.cancel()
+    target = book_cache_dir(sha256_hex)
+    if target.exists() and target.is_dir():
+        shutil.rmtree(target, ignore_errors=True)
 
 
 _pending_saves_lock = threading.Lock()
@@ -456,22 +559,35 @@ _NO_THINKING_KWARGS_ENDPOINTS: set[str] = set()
 
 
 async def _post_chat_completion_async(
-    endpoint: str,
+    llm_url: str,
     payload: dict,
-    headers: dict[str, str],
+    llm_model: str = DEFAULT_LLM_MODEL,
+    llm_api_key: str = DEFAULT_LLM_API_KEY,
+    error_prefix: str = "LLM API request failed",
 ) -> str:
     """POST to /chat/completions with thinking disabled, caching fallback if a cloud API rejects extra kwargs."""
+    endpoint = _chat_completions_url(llm_url)
+    body = dict(payload)
+    if llm_model and llm_model.strip():
+        body["model"] = llm_model.strip()
+    headers = {"Authorization": f"Bearer {llm_api_key.strip()}"} if llm_api_key and llm_api_key.strip() else {}
     client = _get_http_client()
-    if endpoint in _NO_THINKING_KWARGS_ENDPOINTS:
-        resp = await client.post(endpoint, json=payload, headers=headers)
-    else:
-        req_payload = {**payload, "chat_template_kwargs": {"enable_thinking": False}}
-        resp = await client.post(endpoint, json=req_payload, headers=headers)
-        if resp.status_code == 400:
-            _NO_THINKING_KWARGS_ENDPOINTS.add(endpoint)
-            resp = await client.post(endpoint, json=payload, headers=headers)
-    resp.raise_for_status()
-    data = resp.json()
+    try:
+        if endpoint in _NO_THINKING_KWARGS_ENDPOINTS:
+            resp = await client.post(endpoint, json=body, headers=headers)
+        else:
+            req_payload = {**body, "chat_template_kwargs": {"enable_thinking": False}}
+            resp = await client.post(endpoint, json=req_payload, headers=headers)
+            if resp.status_code == 400:
+                _NO_THINKING_KWARGS_ENDPOINTS.add(endpoint)
+                resp = await client.post(endpoint, json=body, headers=headers)
+        resp.raise_for_status()
+        data = resp.json()
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        detail = str(exc) or type(exc).__name__
+        raise RuntimeError(f"{error_prefix} at {endpoint}: {detail}") from exc
     content = str((data.get("choices") or [{}])[0].get("message", {}).get("content", "") or "")
     return _THINK_BLOCK_RE.sub("", content).strip()
 
@@ -484,7 +600,7 @@ async def _llm_parse_page_async(
     llm_model: str = DEFAULT_LLM_MODEL,
     llm_api_key: str = DEFAULT_LLM_API_KEY,
 ) -> str:
-    """Send a rendered PDF page image to any OpenAI-compatible vision endpoint and return Markdown."""
+    """Send a rendered PDF page image to an OpenAI-compatible multimodal LLM and return Markdown."""
     translate_clause = (
         f"Translate prose naturally into {target_language} (keep code blocks verbatim)."
         if target_language and target_language.lower() != "original"
@@ -511,7 +627,6 @@ async def _llm_parse_page_async(
     )
 
     b64_img = base64.b64encode(page_jpg).decode("ascii")
-    endpoint = _chat_completions_url(llm_url)
     payload: dict = {
         "messages": [
             {"role": "system", "content": system_prompt},
@@ -530,22 +645,7 @@ async def _llm_parse_page_async(
         "frequency_penalty": 0.2,
         "max_tokens": 4096,
     }
-    if llm_model and llm_model.strip():
-        payload["model"] = llm_model.strip()
-
-    headers: dict[str, str] = {}
-    if llm_api_key and llm_api_key.strip():
-        headers["Authorization"] = f"Bearer {llm_api_key.strip()}"
-
-    try:
-        return await _post_chat_completion_async(endpoint, payload, headers)
-    except asyncio.CancelledError:
-        raise
-    except Exception as exc:
-        detail = str(exc) or type(exc).__name__
-        raise RuntimeError(
-            f"LLM API request failed at {endpoint}: {detail}"
-        ) from exc
+    return await _post_chat_completion_async(llm_url, payload, llm_model=llm_model, llm_api_key=llm_api_key)
 
 
 async def explain_selection_async(
@@ -556,7 +656,7 @@ async def explain_selection_async(
     llm_model: str = DEFAULT_LLM_MODEL,
     llm_api_key: str = DEFAULT_LLM_API_KEY,
 ) -> str:
-    """Ask the configured OpenAI-compatible LLM/VLM to define a word or explain a selected passage."""
+    """Ask the configured OpenAI-compatible LLM to define a word or explain a selected passage."""
     sel = selection.strip()[:1200]
     ctx = context.strip()[:1500]
     word_count = len(sel.split())
@@ -580,27 +680,18 @@ async def explain_selection_async(
     if ctx and ctx != sel:
         user_msg += f"\n\nSurrounding context:\n{ctx}"
 
-    endpoint = _chat_completions_url(llm_url)
     payload: dict = {
         "messages": [{"role": "user", "content": user_msg}],
         "temperature": 0.2,
         "max_tokens": 512,
     }
-    if llm_model and llm_model.strip():
-        payload["model"] = llm_model.strip()
-
-    headers: dict[str, str] = {}
-    if llm_api_key and llm_api_key.strip():
-        headers["Authorization"] = f"Bearer {llm_api_key.strip()}"
-
-    try:
-        raw_md = await _post_chat_completion_async(endpoint, payload, headers)
-    except asyncio.CancelledError:
-        raise
-    except Exception as exc:
-        detail = str(exc) or type(exc).__name__
-        raise RuntimeError(f"Lookup failed at {endpoint}: {detail}") from exc
-
+    raw_md = await _post_chat_completion_async(
+        llm_url,
+        payload,
+        llm_model=llm_model,
+        llm_api_key=llm_api_key,
+        error_prefix="Lookup failed",
+    )
     if not raw_md:
         return "<p>No response returned.</p>"
     return markdown2.markdown(raw_md, extras=["fenced-code-blocks"])
@@ -722,9 +813,9 @@ def _extract_page_images(
 
 
 def _render_and_extract_page(book: Book, page_idx: int) -> tuple[bytes | None, list[tuple[str, str]]]:
-    """Render a PDF page to 150 DPI JPEG and extract its embedded images (runs in worker thread).
+    """Render a PDF page to JPEG (at PDF_RENDER_DPI) and extract its embedded images (runs in worker thread).
 
-    Returns (None, []) for completely blank PDF pages so we skip the VLM call entirely.
+    Returns (None, []) for completely blank PDF pages so we skip the LLM call entirely.
     """
     if not book.pdf_bytes:
         raise RuntimeError("PDF data is missing for on-demand parsing")
@@ -734,7 +825,7 @@ def _render_and_extract_page(book: Book, page_idx: int) -> tuple[bytes | None, l
         img_items = _extract_page_images(doc, page, book, page_idx)
         if not img_items and not page.get_text("text").strip() and not page.get_drawings():
             return None, []
-        page_jpg = page.get_pixmap(dpi=150, alpha=False).tobytes("jpeg", jpg_quality=85)
+        page_jpg = page.get_pixmap(dpi=PDF_RENDER_DPI, alpha=False).tobytes("jpeg", jpg_quality=85)
         return page_jpg, img_items
     finally:
         doc.close()
@@ -946,11 +1037,19 @@ def parse_book_bytes(
     cached = load_cached_book(sha256_hex, target_language=cache_lang)
     if cached is not None:
         if suffix == ".pdf":
-            cached.pdf_bytes = data  # In-memory only, for any unparsed chapters
+            cached.pdf_bytes = data
+            if not all(c.is_parsed for c in cached.chapters):
+                src_pdf = book_source_pdf_path(sha256_hex)
+                if not src_pdf.exists():
+                    _atomic_write_bytes(src_pdf, data)
         return cached, True
 
     if suffix == ".pdf":
-        return open_pdf_lazy(data, filename, book_id=sha256_hex), False
+        book = open_pdf_lazy(data, filename, book_id=sha256_hex)
+        if book.chapters:
+            _atomic_write_bytes(book_source_pdf_path(sha256_hex), data)
+            save_cached_book(book, target_language=cache_lang)
+        return book, False
 
     with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
         tmp.write(data)
@@ -964,27 +1063,3 @@ def parse_book_bytes(
         return book, False
     finally:
         tmp_path.unlink(missing_ok=True)
-
-
-def create_demo_book() -> Book:
-    """Create a built-in sample book so users can test read-along immediately."""
-    ch1_paragraphs = [
-        "Welcome to minReader, a minimal, distraction-free PDF and EPUB read-along web application powered entirely by Python and Kyutai Pocket TTS.",
-        "Press Space or click Play below to start listening. As each sentence is spoken, every word highlights smoothly in real time.",
-        "Click any word to jump playback straight to that spot, or double-click a word (or drag-select a passage) to look it up with your local model. Use the Left and Right arrow keys to step word by word, Shift with arrows for sentences, / to search, and F for Focus Mode.",
-        "When you are ready to read your own book, open the sidebar on the left and drop any PDF or EPUB file.",
-    ]
-    ch2_paragraphs = [
-        "Kyutai Pocket TTS synthesizes natural, expressive speech locally on your CPU. Each sentence is generated on demand while the next sentences are pre-fetched in the background for seamless transitions, and playback speed adjusts instantly.",
-        "Try switching between the 20 terminal-inspired color schemes, opening the Aa menu for fonts and 2-Page Spread, or connecting Hardcover.app in the Tune panel.",
-    ]
-    chapters = [
-        _build_chapter_from_items(0, "Getting Started", [("paragraph", p) for p in ch1_paragraphs]),
-        _build_chapter_from_items(1, "How It Works", [("paragraph", p) for p in ch2_paragraphs]),
-    ]
-    return Book(
-        book_id="demo-book",
-        title="Welcome to minReader",
-        source_format="epub",
-        chapters=chapters,
-    )

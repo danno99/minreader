@@ -43,6 +43,17 @@ def _clean_token(token: str) -> str:
     return tok
 
 
+def _opt_int(val: Any) -> int | None:
+    return int(val) if val is not None else None
+
+
+def _first_me(data: dict[str, Any]) -> dict[str, Any]:
+    me = data.get("me") or []
+    if isinstance(me, list):
+        return me[0] if me else {}
+    return me if isinstance(me, dict) else {}
+
+
 @dataclass(slots=True)
 class HardcoverBook:
     """Linked or matched Hardcover.app book metadata."""
@@ -57,6 +68,7 @@ class HardcoverBook:
     read_id: int | None = None
     progress_pages: int | None = None
     status_id: int | None = None
+    cover_url: str = ""
 
     @property
     def url(self) -> str:
@@ -71,13 +83,14 @@ class HardcoverBook:
             book_id=int(data["book_id"]),
             title=str(data.get("title") or ""),
             authors=str(data.get("authors") or ""),
-            pages=int(data["pages"]) if data.get("pages") is not None else None,
+            pages=_opt_int(data.get("pages")),
             slug=str(data.get("slug") or ""),
-            edition_id=int(data["edition_id"]) if data.get("edition_id") is not None else None,
-            user_book_id=int(data["user_book_id"]) if data.get("user_book_id") is not None else None,
-            read_id=int(data["read_id"]) if data.get("read_id") is not None else None,
-            progress_pages=int(data["progress_pages"]) if data.get("progress_pages") is not None else None,
-            status_id=int(data["status_id"]) if data.get("status_id") is not None else None,
+            edition_id=_opt_int(data.get("edition_id")),
+            user_book_id=_opt_int(data.get("user_book_id")),
+            read_id=_opt_int(data.get("read_id")),
+            progress_pages=_opt_int(data.get("progress_pages")),
+            status_id=_opt_int(data.get("status_id")),
+            cover_url=str(data.get("cover_url") or ""),
         )
 
 
@@ -86,7 +99,7 @@ def _link_path(book_sha: str) -> Path:
 
 
 def load_hardcover_link(book_sha: str) -> HardcoverBook | None:
-    if not book_sha or book_sha == "demo-book":
+    if not book_sha:
         return None
     path = _link_path(book_sha)
     if not path.exists():
@@ -98,7 +111,7 @@ def load_hardcover_link(book_sha: str) -> HardcoverBook | None:
 
 
 def save_hardcover_link(book_sha: str, hc_book: HardcoverBook) -> None:
-    if not book_sha or book_sha == "demo-book":
+    if not book_sha:
         return
     path = _link_path(book_sha)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -108,7 +121,7 @@ def save_hardcover_link(book_sha: str, hc_book: HardcoverBook) -> None:
 
 
 def delete_hardcover_link(book_sha: str) -> None:
-    if not book_sha or book_sha == "demo-book":
+    if not book_sha:
         return
     path = _link_path(book_sha)
     try:
@@ -142,25 +155,19 @@ async def _gql(token: str, query: str, variables: dict[str, Any] | None = None) 
     return body.get("data") or {}
 
 
+async def _mutate(token: str, query: str, variables: dict[str, Any], key: str) -> dict[str, Any]:
+    res = (await _gql(token, query, variables)).get(key) or {}
+    if res.get("error"):
+        raise RuntimeError(f"Hardcover: {res['error']}")
+    return res
+
+
 async def verify_token_async(token: str) -> str:
     """Verify the Hardcover API token and return the authenticated username."""
-    data = await _gql(token, "query { me { id username } }")
-    me_list = data.get("me") or []
-    me = me_list[0] if isinstance(me_list, list) and me_list else (me_list if isinstance(me_list, dict) else None)
-    if not me or not me.get("username"):
+    me = _first_me(await _gql(token, "query { me { id username } }"))
+    if not me.get("username"):
         raise RuntimeError("Could not verify Hardcover token.")
     return str(me["username"])
-
-
-def _extract_authors(book_obj: dict[str, Any]) -> str:
-    contribs = book_obj.get("contributions") or []
-    names: list[str] = []
-    for c in contribs:
-        author = (c or {}).get("author") or {}
-        name = str(author.get("name") or "").strip()
-        if name and name not in names:
-            names.append(name)
-    return ", ".join(names[:2])
 
 
 async def search_books_async(token: str, query: str, limit: int = 8) -> list[HardcoverBook]:
@@ -176,22 +183,19 @@ async def search_books_async(token: str, query: str, limit: int = 8) -> list[Har
     }
     """
     data = await _gql(token, gql, {"q": q, "limit": limit})
-    search_obj = data.get("search") or {}
-    raw_results = search_obj.get("results") or {}
+    raw_results = (data.get("search") or {}).get("results") or {}
     if isinstance(raw_results, str):
         raw_results = json.loads(raw_results)
-    hits = raw_results.get("hits") or []
     results: list[HardcoverBook] = []
-    for hit in hits:
+    for hit in raw_results.get("hits") or []:
         doc = (hit or {}).get("document") or hit or {}
         if not doc.get("id"):
             continue
         author_names = doc.get("author_names") or []
-        if isinstance(author_names, list) and author_names:
-            authors = ", ".join(str(a) for a in author_names[:2] if a)
-        else:
-            authors = _extract_authors(doc)
+        authors = ", ".join(str(a) for a in author_names[:2] if a) if isinstance(author_names, list) else ""
         ed_id = doc.get("default_physical_edition_id") or doc.get("default_ebook_edition_id")
+        raw_img = doc.get("image") or doc.get("cached_image")
+        cover_url = str(raw_img.get("url") or "") if isinstance(raw_img, dict) else (str(raw_img) if isinstance(raw_img, str) else "")
         results.append(
             HardcoverBook(
                 book_id=int(doc["id"]),
@@ -200,13 +204,14 @@ async def search_books_async(token: str, query: str, limit: int = 8) -> list[Har
                 pages=int(doc["pages"]) if doc.get("pages") else None,
                 slug=str(doc.get("slug") or ""),
                 edition_id=int(ed_id) if ed_id else None,
+                cover_url=cover_url,
             )
         )
     return results
 
 
 async def fetch_user_book_state_async(token: str, hc_book: HardcoverBook) -> HardcoverBook:
-    """Refresh user_book_id, latest read_id, status_id, and progress_pages from Hardcover."""
+    """Refresh user_book_id, latest read_id, status_id, progress_pages, and cover_url from Hardcover."""
     gql = """
     query GetUserBook($bookId: Int!) {
       me {
@@ -214,6 +219,11 @@ async def fetch_user_book_state_async(token: str, hc_book: HardcoverBook) -> Har
           id
           status_id
           edition_id
+          book {
+            image {
+              url
+            }
+          }
           user_book_reads(limit: 1, order_by: { id: desc }) {
             id
             progress_pages
@@ -223,10 +233,8 @@ async def fetch_user_book_state_async(token: str, hc_book: HardcoverBook) -> Har
       }
     }
     """
-    data = await _gql(token, gql, {"bookId": hc_book.book_id})
-    me_list = data.get("me") or []
-    me = me_list[0] if isinstance(me_list, list) and me_list else (me_list if isinstance(me_list, dict) else {})
-    ubs = (me or {}).get("user_books") or []
+    me = _first_me(await _gql(token, gql, {"bookId": hc_book.book_id}))
+    ubs = me.get("user_books") or []
     if not ubs:
         hc_book.user_book_id = None
         hc_book.read_id = None
@@ -235,14 +243,17 @@ async def fetch_user_book_state_async(token: str, hc_book: HardcoverBook) -> Har
         return hc_book
     ub = ubs[0]
     hc_book.user_book_id = int(ub["id"])
-    hc_book.status_id = int(ub["status_id"]) if ub.get("status_id") is not None else None
+    hc_book.status_id = _opt_int(ub.get("status_id"))
     if ub.get("edition_id"):
         hc_book.edition_id = int(ub["edition_id"])
+    img_url = (((ub.get("book") or {}).get("image") or {}).get("url") or "")
+    if img_url:
+        hc_book.cover_url = str(img_url)
     reads = ub.get("user_book_reads") or []
     if reads:
         r = reads[0]
         hc_book.read_id = int(r["id"])
-        hc_book.progress_pages = int(r["progress_pages"]) if r.get("progress_pages") is not None else None
+        hc_book.progress_pages = _opt_int(r.get("progress_pages"))
     else:
         hc_book.read_id = None
         hc_book.progress_pages = None
@@ -295,29 +306,16 @@ async def sync_progress_async(
         ins_ub = """
         mutation InsertUserBook($bookId: Int!, $statusId: Int!, $editionId: Int) {
           insert_user_book(
-            object: {
-              book_id: $bookId
-              status_id: $statusId
-              edition_id: $editionId
-            }
-          ) {
-            id
-            error
-          }
+            object: { book_id: $bookId, status_id: $statusId, edition_id: $editionId }
+          ) { id error }
         }
         """
-        res = await _gql(
+        ub_res = await _mutate(
             token,
             ins_ub,
-            {
-                "bookId": hc_book.book_id,
-                "statusId": target_status,
-                "editionId": hc_book.edition_id,
-            },
+            {"bookId": hc_book.book_id, "statusId": target_status, "editionId": hc_book.edition_id},
+            "insert_user_book",
         )
-        ub_res = res.get("insert_user_book") or {}
-        if ub_res.get("error"):
-            raise RuntimeError(f"Hardcover: {ub_res['error']}")
         if ub_res.get("id"):
             hc_book.user_book_id = int(ub_res["id"])
         hc_book.status_id = target_status
@@ -325,28 +323,10 @@ async def sync_progress_async(
     elif hc_book.status_id != target_status:
         upd_ub = """
         mutation UpdateUserBook($id: Int!, $statusId: Int!) {
-          update_user_book(
-            id: $id
-            object: {
-              status_id: $statusId
-            }
-          ) {
-            id
-            error
-          }
+          update_user_book(id: $id, object: { status_id: $statusId }) { id error }
         }
         """
-        res = await _gql(
-            token,
-            upd_ub,
-            {
-                "id": hc_book.user_book_id,
-                "statusId": target_status,
-            },
-        )
-        ub_res = res.get("update_user_book") or {}
-        if ub_res.get("error"):
-            raise RuntimeError(f"Hardcover: {ub_res['error']}")
+        await _mutate(token, upd_ub, {"id": hc_book.user_book_id, "statusId": target_status}, "update_user_book")
         hc_book.status_id = target_status
         # Re-fetch active read_id because changing status on Hardcover can create a new user_book_read.
         hc_book = await fetch_user_book_state_async(token, hc_book)
@@ -360,28 +340,16 @@ async def sync_progress_async(
         mutation UpdateRead($id: Int!, $pages: Int!, $finishedAt: date) {
           update_user_book_read(
             id: $id
-            object: {
-              progress_pages: $pages
-              finished_at: $finishedAt
-            }
-          ) {
-            id
-            error
-          }
+            object: { progress_pages: $pages, finished_at: $finishedAt }
+          ) { id error }
         }
         """
-        res = await _gql(
+        await _mutate(
             token,
             upd_read,
-            {
-                "id": hc_book.read_id,
-                "pages": hc_page,
-                "finishedAt": today if mark_finished else None,
-            },
+            {"id": hc_book.read_id, "pages": hc_page, "finishedAt": today if mark_finished else None},
+            "update_user_book_read",
         )
-        r_res = res.get("update_user_book_read") or {}
-        if r_res.get("error"):
-            raise RuntimeError(f"Hardcover: {r_res['error']}")
     else:
         ins_read = """
         mutation InsertRead($userBookId: Int!, $pages: Int!, $editionId: Int, $startedAt: date, $finishedAt: date) {
@@ -393,13 +361,10 @@ async def sync_progress_async(
               started_at: $startedAt
               finished_at: $finishedAt
             }
-          ) {
-            id
-            error
-          }
+          ) { id error }
         }
         """
-        res = await _gql(
+        r_res = await _mutate(
             token,
             ins_read,
             {
@@ -409,10 +374,8 @@ async def sync_progress_async(
                 "startedAt": today,
                 "finishedAt": today if mark_finished else None,
             },
+            "insert_user_book_read",
         )
-        r_res = res.get("insert_user_book_read") or {}
-        if r_res.get("error"):
-            raise RuntimeError(f"Hardcover: {r_res['error']}")
         if r_res.get("id"):
             hc_book.read_id = int(r_res["id"])
 

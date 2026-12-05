@@ -13,7 +13,7 @@ A minimal, distraction-free, 100% Python **PDF & EPUB read-along web app** power
 - **Multimodal LLM PDF Parsing:** Renders PDF pages to Markdown (headings, bold/italic, inline `code`, lists, tables, callouts, and fenced code blocks) with optional live translation. Blank pages are skipped locally with zero API calls.
 - **Code-Aware Narration:** Fenced code blocks and standalone code lines display cleanly in monospace while being **automatically skipped by TTS**, so technical books read naturally without narrating raw syntax.
 - **Inline Figures & Grouped Chapters:** Extracts embedded PDF/EPUB images inline with their captions, and groups PDF pages into collapsible chapters from the PDF Table of Contents (or 10-page sections when no TOC exists).
-- **Live Priority Queue:** Parses pages in parallel (`MINREADER_LLM_PARALLEL`, default `2`) centered on your current reading position, with a live header queue indicator (`[ ● 5  ● 6 ‹‹ 7 ‹ 8 ]`). Navigating to an unparsed page or running a lookup automatically preempts speculative background pages so urgent requests run immediately. Includes an optional **Background-parse full book** toggle.
+- **Live Priority Queue:** Parses pages via a priority queue (`MINREADER_LLM_PARALLEL`, default `1`) centered on your current reading position, with a live header queue indicator (`[ ● 5 ‹‹ 6 ‹ 7 ]`). Navigating to an unparsed page or running a lookup automatically preempts speculative background pages so urgent requests run immediately. Includes an optional **Background-parse full book** toggle.
 - **Local Dictionary & "Explain This":** Double-click any word, `Alt + Click`, or drag-select any phrase or code snippet (`✦ Explain`) for an instant context-aware definition or explanation from your configured LLM.
 - **In-Book Search:** Press `/` or `Ctrl+K` to search across all parsed pages/chapters with highlighted snippets and jump straight to any match.
 - **Built-In + Zero-Shot Cloned Voices:** Ships with Pocket TTS's 8 built-in voices (`alba`, `marius`, `javert`, `jean`, `fantine`, `cosette`, `eponine`, `azelma`) plus instant voice cloning from any `.wav` / `.mp3` / `.flac` / `.ogg` / `.safetensors` prompt in `~/.cache/minreader/voices/`.
@@ -71,7 +71,7 @@ Open **http://127.0.0.1:7777** in your browser, open the left sidebar, and drop 
 
 minReader uses a single OpenAI-compatible `/v1/chat/completions` endpoint for both **PDF-to-Markdown parsing (vision)** and **Local Dictionary / "Explain This" lookups (chat)**. To use all features, choose a model that supports **both vision and general chat**.
 
-By default, minReader connects to `http://localhost:8080`. Configure the URL, model name, and optional API key in the sidebar **Tune → LLM API & Translation** panel (or via environment variables).
+By default, minReader connects to `http://localhost:8080`. Configure the URL, model name, and optional API key in the top-right **Settings** menu (or via environment variables).
 
 ### Local `llama-server` Examples
 
@@ -85,7 +85,7 @@ llama-server -hf unsloth/Qwen3-VL-4B-Instruct-GGUF:Q4_K_M --port 8080 --ctx-size
 
 - **Choosing a model:** Use a general-purpose multimodal chat model with vision enabled—such as **Qwen4-35B-A3B** (with its `mmproj` loaded, e.g. via `llama-server` router), **Qwen3-VL-8B**, or **Qwen3-VL-4B**.
 - **Thinking / reasoning models:** minReader automatically disables reasoning on API calls (`chat_template_kwargs: {"enable_thinking": false}`, with automatic fallback for strict cloud APIs) so parsing and lookups stay fast.
-- **Router mode & cloud APIs:** For `llama-server` router, Gemini, OpenRouter, or Groq, set **Base URL**, **Model**, and (for cloud providers) **API Key** in the **Tune** panel or via `MINREADER_LLM_URL`, `MINREADER_LLM_MODEL`, and `MINREADER_LLM_API_KEY`.
+- **Router mode & cloud APIs:** For `llama-server` router, Gemini, OpenRouter, or Groq, set **Base URL**, **Model**, and (for cloud providers) **API Key** in the top-right **Settings** menu or via `MINREADER_LLM_URL`, `MINREADER_LLM_MODEL`, and `MINREADER_LLM_API_KEY`.
 
 ---
 
@@ -113,7 +113,7 @@ The 8 built-in Pocket TTS voices (`alba`, `marius`, `javert`, `jean`, `fantine`,
 To clone custom voices from audio prompts:
 
 1. **Accept the model terms (one-time):** Visit [huggingface.co/kyutai/pocket-tts](https://huggingface.co/kyutai/pocket-tts) and click **Agree**.
-2. **Add a Hugging Face Read token:** Create a free Read token at [huggingface.co/settings/tokens](https://huggingface.co/settings/tokens) (`hf_...`), paste it into **Tune → Pocket TTS → HF Token**, and click **Test** to verify access (or pass `HF_TOKEN=hf_...` as an environment variable).
+2. **Add a Hugging Face Read token:** Create a free Read token at [huggingface.co/settings/tokens](https://huggingface.co/settings/tokens) (`hf_...`), paste it into **Settings → Pocket TTS → HF Token**, and click **Test** to verify access (or pass `HF_TOKEN=hf_...` as an environment variable).
 3. **Add voice files:** Drop any clean 5–15 second `.wav`, `.mp3`, `.flac`, or `.ogg` file into `~/.cache/minreader/voices/` and refresh the browser.
 
 To download Kyutai's official `.wav` voice pack (`kyutai/tts-voices`) cleanly without `git-lfs` pointer issues:
@@ -130,7 +130,7 @@ find /tmp/tts-voices -name "*.wav" -exec cp {} ~/.cache/minreader/voices/ \;
 ## Hardcover.app Sync (Optional)
 
 1. Copy your personal API token from [hardcover.app/settings](https://hardcover.app/settings).
-2. Paste it into **Tune → Hardcover.app → API Token** (or set `MINREADER_HARDCOVER_TOKEN`) and click **Test**.
+2. Paste it into **Settings → Hardcover.app → API Token** (or set `MINREADER_HARDCOVER_TOKEN`) and click **Test**.
 3. Leave **Auto-link & sync** enabled to automatically match books on open, resume from your saved Hardcover page, and sync progress when you pause TTS or finish a page/chapter. You can also link, unlink, jump, or mark **Finished** manually from the header bookmark icon.
 
 ---
@@ -159,7 +159,8 @@ find /tmp/tts-voices -name "*.wav" -exec cp {} ~/.cache/minreader/voices/ \;
 | `--llm-url` | `MINREADER_LLM_URL` | `http://localhost:8080` | OpenAI-compatible multimodal LLM base URL |
 | — | `MINREADER_LLM_MODEL` | *(empty)* | Model name (optional for standalone `llama-server`, required for router/cloud) |
 | — | `MINREADER_LLM_API_KEY` | *(empty)* | Bearer API key for cloud providers |
-| — | `MINREADER_LLM_PARALLEL` | `2` | Max concurrent PDF page requests |
+| — | `MINREADER_LLM_PARALLEL` | `1` | Max concurrent PDF page requests |
+| — | `MINREADER_PDF_DPI` | `120` | Render DPI for PDF pages sent to the LLM (higher = sharper scans, slower prefill) |
 | — | `MINREADER_DATA_DIR` | `~/.cache/minreader` | Root directory for persisted data (`books/`, `voices/`, `settings.json`) |
 | — | `MINREADER_CACHE_DIR` | `~/.cache/minreader/books` | Directory for SHA-256 parsed-book JSON cache |
 | — | `MINREADER_VOICES_DIR` | `~/.cache/minreader/voices` | Custom voice prompt directory for Pocket TTS |
@@ -180,7 +181,7 @@ Example:
 All app data lives under `~/.cache/minreader/` (Windows: `%USERPROFILE%\.cache\minreader\`):
 
 - **`settings.json`** — UI, typography, theme, and API preferences (reading position is never persisted locally).
-- **`books/{sha256}/`** — Self-contained folder per book holding `original.json`, any translated `{lang}.json`, optional `hardcover.json`, and `media/` for extracted images. Source `.pdf` / `.epub` files are never duplicated.
+- **`books/{sha256}/`** — Self-contained folder per book holding `meta.json`, `original.json`, any translated `{lang}.json`, optional `hardcover.json`, and `media/` for extracted images. Partially parsed PDFs temporarily keep `source.pdf` so they can resume parsing from the Library, and delete it automatically once 100% parsed.
 - **`voices/`** — Optional custom voice prompts for Pocket TTS zero-shot cloning.
 - **TTS audio** — Content-hashed in-memory LRU cache only (never written to disk).
 

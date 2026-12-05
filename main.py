@@ -34,8 +34,10 @@ from parser import (
     DEFAULT_LLM_API_KEY,
     DEFAULT_LLM_MODEL,
     DEFAULT_LLM_URL,
-    create_demo_book,
+    delete_cached_book,
     explain_selection_async,
+    flush_pending_saves,
+    list_cached_books,
     load_cached_book,
     parse_book_bytes,
     parse_pdf_page_async,
@@ -50,7 +52,7 @@ tts_engine = TTSEngine()
 # In-memory store for extracted PDF/EPUB images served via /api/media/{media_id}.
 media_store: dict[str, MediaItem] = {}
 # Max concurrent VLM page requests (matches llama-server --parallel slots).
-LLM_PARALLEL = max(1, int(os.environ.get("MINREADER_LLM_PARALLEL", "2")))
+LLM_PARALLEL = max(1, int(os.environ.get("MINREADER_LLM_PARALLEL", "1")))
 # Persisted UI preferences (never stores reading position).
 SETTINGS_PATH = Path(
     os.environ.get("MINREADER_SETTINGS_PATH", str(CACHE_ROOT / "settings.json"))
@@ -261,7 +263,7 @@ def _render_book_continuous_html(book: Book) -> str:
 class ReaderState:
     """Per-client reading and playback state."""
 
-    book: Book = field(default_factory=create_demo_book)
+    book: Book = field(default_factory=lambda: Book(book_id="", title="", source_format="epub"))
     chapter_idx: int = 0
     sentence_idx: int = 0
     word_id: int = 0
@@ -323,6 +325,7 @@ async def reader_page() -> None:
         did_set_busy = not tts_engine.is_loaded
         if did_set_busy:
             header_status_label.set_text("Loading TTS model...")
+            header_status_label.set_visibility(True)
             _set_llm_busy(1)
         try:
             loaded_voices = await asyncio.to_thread(tts_engine.get_voices)
@@ -336,7 +339,11 @@ async def reader_page() -> None:
         finally:
             if did_set_busy:
                 _set_llm_busy(-1)
-            _update_header_status()
+            if in_library:
+                header_status_label.set_text("")
+                header_status_label.set_visibility(False)
+            else:
+                _update_header_status()
 
     # --- Helper callbacks ---
     def update_progress_label() -> None:
@@ -638,7 +645,7 @@ async def reader_page() -> None:
 
     def _pump_queue(book: Book) -> None:
         """Fill free LLM_PARALLEL slots with whichever queued pages are closest to state.chapter_idx."""
-        if state.book is not book or book.source_format != "pdf":
+        if state.book is not book or book.source_format != "pdf" or not book.pdf_bytes:
             return
         while lookup_inflight == 0 and len(active_workers) < LLM_PARALLEL and pending_pages:
             next_page = min(pending_pages, key=_queue_priority_key)
@@ -816,6 +823,16 @@ async def reader_page() -> None:
             canvas_html.set_content(_render_chapter_html(ch, chapter_idx))
 
         if not ch.is_parsed and state.book.source_format == "pdf":
+            if not state.book.pdf_bytes:
+                if not state.continuous_scroll:
+                    canvas_html.set_content(
+                        f'<h1 class="reader-chapter-title">{html.escape(ch.title)}</h1>'
+                        f'<p class="reader-placeholder"><span>Drop the original PDF to parse remaining pages.</span></p>'
+                    )
+                ui.notify("Drop the original PDF to parse remaining pages.", type="info")
+                update_progress_label()
+                update_page_nav()
+                return
             progress_label.set_text(f"Parsing {ch.title}...")
             try:
                 await _preempt_background_pages(exclude=chapter_idx)
@@ -871,7 +888,7 @@ async def reader_page() -> None:
 
     def _update_header_status(suffix: str = "") -> None:
         total = len(state.book.chapters)
-        if state.book.book_id == "demo-book" or total == 0:
+        if not state.book.book_id or total == 0:
             header_queue_html.set_content("")
             header_queue_html.set_visibility(False)
             header_status_label.set_text("")
@@ -995,6 +1012,167 @@ async def reader_page() -> None:
                             chapter_buttons[idx] = (btn, ch.title)
                             chapter_expansions[idx] = exp
 
+    in_library = True
+
+    def _set_reader_chrome(visible: bool) -> None:
+        for el in (menu_btn, view_mode_pill, aa_btn, focus_btn, reader_stage, floating_bar):
+            el.set_visibility(visible)
+
+    def _hide_library() -> None:
+        nonlocal in_library
+        in_library = False
+        library_view.set_visibility(False)
+        _set_reader_chrome(True)
+
+    def refresh_library_grid() -> None:
+        books = list_cached_books()
+        library_grid.clear()
+        with library_grid:
+            if not books:
+                ui.label("No cached books yet — drop a PDF or EPUB above to start reading.").classes(
+                    "subtle-meta py-8 col-span-full text-center"
+                )
+                return
+            for meta in books:
+                bid = str(meta["book_id"])
+                title = str(meta.get("title") or "Untitled")
+                fmt = str(meta.get("source_format") or "pdf").upper()
+                total_ch = int(meta.get("total_chapters") or 0)
+                parsed_ch = int(meta.get("parsed_chapters") or 0)
+                authors = str(meta.get("authors") or "")
+                cover_url = str(meta.get("cover_url") or "")
+                hc_pages = meta.get("hc_pages")
+                hc_prog = meta.get("hc_progress_pages")
+                hc_status = meta.get("hc_status_id")
+
+                if fmt == "PDF":
+                    count_label = f"{parsed_ch}/{total_ch} parsed" if parsed_ch < total_ch else f"{total_ch} pages"
+                else:
+                    count_label = f"{total_ch} chapters"
+
+                status_pill = ""
+                pct: float | None = None
+                sub_prog = ""
+                if hc_status == 3:
+                    status_pill = "Finished"
+                    pct = 100.0
+                    sub_prog = f"{hc_pages} pages" if hc_pages else "Completed"
+                elif hc_prog and hc_pages:
+                    status_pill = "Reading"
+                    pct = min(100.0, max(0.0, (float(hc_prog) / float(hc_pages)) * 100.0))
+                    sub_prog = f"p.{hc_prog} / {hc_pages} · {round(pct)}%"
+                elif hc_status == 2:
+                    status_pill = "Reading"
+                elif fmt == "PDF" and total_ch > 0 and parsed_ch < total_ch:
+                    pct = min(100.0, max(0.0, (parsed_ch / total_ch) * 100.0))
+
+                with ui.element("div").classes("library-card").on(
+                    "click", lambda _ev, b_id=bid: open_cached_book(b_id)
+                ):
+                    with ui.element("div").classes("library-cover"):
+                        if cover_url:
+                            ui.html(
+                                f'<img src="{html.escape(cover_url)}" alt="" class="library-cover-img" loading="lazy" />',
+                                sanitize=False,
+                            )
+                        else:
+                            with ui.element("div").classes("library-cover-placeholder"):
+                                ui.icon("menu_book", size="1.45rem").classes("opacity-55")
+                                ui.label(fmt).classes("library-cover-fmt")
+
+                    with ui.element("div").classes("library-card-body"):
+                        with ui.row().classes("w-full items-center justify-between no-wrap gap-1.5"):
+                            with ui.row().classes("items-center gap-1.5 no-wrap min-w-0"):
+                                ui.label(fmt).classes("library-badge")
+                                if status_pill:
+                                    ui.label(status_pill).classes(
+                                        "library-status-pill is-done" if status_pill == "Finished" else "library-status-pill"
+                                    )
+                            del_btn = ui.button(icon="close").props("flat round dense size=xs").classes("library-delete-btn").tooltip("Remove from cache")
+                            del_btn.on("click.stop", lambda _ev, b_id=bid, t=title: remove_cached_book(b_id, t))
+
+                        ui.label(title).classes("library-card-title")
+                        if authors:
+                            ui.label(authors).classes("library-card-author")
+
+                        with ui.element("div").classes("library-card-footer"):
+                            meta_line = f"{count_label} · {sub_prog}" if sub_prog else count_label
+                            ui.label(meta_line).classes("subtle-meta text-xs truncate")
+                            if pct is not None:
+                                with ui.element("div").classes("library-progress-track"):
+                                    ui.element("div").classes("library-progress-fill").style(f"width: {pct:.1f}%;")
+
+    def show_library() -> None:
+        nonlocal in_library, book_generation, active_chapter_btn_idx
+        book_generation += 1
+        _cancel_all_work()
+        flush_pending_saves()
+        on_close_lookup()
+        drawer.hide()
+        in_library = True
+        state.book = Book(book_id="", title="", source_format="epub")
+        state.hardcover_book = None
+        media_store.clear()
+        canvas_html.set_content("")
+        search_input.set_value("")
+        chapter_list_container.clear()
+        chapter_buttons.clear()
+        chapter_expansions.clear()
+        active_chapter_btn_idx = None
+        _set_reader_chrome(False)
+        hc_btn.set_visibility(False)
+        header_queue_html.set_visibility(False)
+        header_status_label.set_visibility(False)
+        header_queue_tooltip.set_visibility(False)
+        book_title_label.set_text("Library")
+        library_view.set_visibility(True)
+        refresh_library_grid()
+
+    def remove_cached_book(book_id: str, title: str) -> None:
+        delete_cached_book(book_id)
+        refresh_library_grid()
+        ui.notify(f"Removed “{title}” from cache", type="info")
+
+    async def _open_book(book: Book, from_cache: bool, expected_gen: int) -> None:
+        _hide_library()
+        media_store.clear()
+        media_store.update(book.media)
+        state.book = book
+        state.chapter_idx = 0
+        state.hardcover_book = load_hardcover_link(book.book_id)
+        book_title_label.set_text(book.title)
+        library_uploader.reset()
+        search_input.set_value("")
+        refresh_chapter_list()
+        _update_hc_visibility()
+        if state.hardcover_token.strip() and book.book_id:
+            if state.hardcover_book:
+                asyncio.create_task(_refresh_hc_state_bg(book.book_id))
+            elif state.hardcover_auto_sync:
+                asyncio.create_task(_auto_link_hc_bg(book.book_id, book.title))
+
+        await render_book_view(0)
+        if expected_gen != book_generation:
+            return
+        _update_header_status("cached" if from_cache else "")
+
+    async def open_cached_book(book_id: str) -> None:
+        nonlocal book_generation
+        book_generation += 1
+        my_gen = book_generation
+        _cancel_all_work()
+        book = await asyncio.to_thread(
+            lambda: load_cached_book(book_id, state.target_language)
+            or load_cached_book(book_id, DEFAULT_LANGUAGE)
+        )
+        if my_gen != book_generation:
+            return
+        if book is None or not book.chapters:
+            ui.notify("Could not load cached book.", type="warning")
+            refresh_library_grid()
+            return
+        await _open_book(book, from_cache=True, expected_gen=my_gen)
+
     async def handle_upload(e) -> None:
         nonlocal book_generation
         book_generation += 1
@@ -1021,27 +1199,7 @@ async def reader_page() -> None:
             if not book.chapters:
                 ui.notify("No readable text found in this document.", type="warning")
                 return
-            media_store.clear()
-            media_store.update(book.media)
-            state.book = book
-            state.chapter_idx = 0
-            state.hardcover_book = load_hardcover_link(book.book_id)
-            book_title_label.set_text(book.title)
-            upload_panel.set_visibility(False)
-            uploader.reset()
-            search_input.set_value("")
-            refresh_chapter_list()
-            _update_hc_visibility()
-            if state.hardcover_token.strip():
-                if state.hardcover_book:
-                    asyncio.create_task(_refresh_hc_state_bg(book.book_id))
-                elif state.hardcover_auto_sync:
-                    asyncio.create_task(_auto_link_hc_bg(book.book_id, book.title))
-
-            await render_book_view(0)
-            if my_gen != book_generation:
-                return
-            _update_header_status("cached" if from_cache else "")
+            await _open_book(book, from_cache=from_cache, expected_gen=my_gen)
         except asyncio.CancelledError:
             return
         except Exception as exc:
@@ -1053,7 +1211,7 @@ async def reader_page() -> None:
     async def on_language_change(e) -> None:
         state.target_language = e.value
         _save_settings(state)
-        if state.book.source_format == "pdf":
+        if not in_library and state.book.source_format == "pdf":
             _cancel_all_work()
             cached = await asyncio.to_thread(
                 load_cached_book, state.book.book_id, state.target_language
@@ -1062,6 +1220,9 @@ async def reader_page() -> None:
                 cached.pdf_bytes = state.book.pdf_bytes
                 media_store.update(cached.media)
                 state.book = cached
+            elif not state.book.pdf_bytes:
+                ui.notify("Drop the original PDF to translate into another language.", type="info")
+                return
             else:
                 for ch in state.book.chapters:
                     ch.is_parsed = False
@@ -1251,6 +1412,8 @@ async def reader_page() -> None:
                     ui.html(f'<div class="search-result-snippet">{snippet}</div>', sanitize=False)
 
     def on_open_search(_e) -> None:
+        if in_library:
+            return
         drawer.show()
         client.run_javascript("window.minReader.focusSearchInput();")
 
@@ -1302,7 +1465,7 @@ async def reader_page() -> None:
 
     # --- Hardcover.app Integration ---
     def _update_hc_visibility() -> None:
-        show = bool(state.hardcover_token.strip()) and state.book.book_id != "demo-book"
+        show = bool(state.hardcover_token.strip()) and bool(state.book.book_id) and not in_library
         try:
             hc_btn.set_visibility(show)
             if show:
@@ -1543,7 +1706,8 @@ async def reader_page() -> None:
         else:
             page_mode_btn.classes(add="active-mode")
             scroll_mode_btn.classes(remove="active-mode")
-        await render_book_view(state.chapter_idx)
+        if not in_library:
+            await render_book_view(state.chapter_idx)
 
     # --- Client -> Server Events ---
     async def on_word_click(e) -> None:
@@ -1585,6 +1749,8 @@ async def reader_page() -> None:
             update_play_button()
 
     async def on_chapter_visible(e) -> None:
+        if in_library:
+            return
         ch_idx = e.args.get("chapter_idx")
         if not isinstance(ch_idx, int) or state.book.source_format != "pdf":
             return
@@ -1603,7 +1769,7 @@ async def reader_page() -> None:
         _schedule_batch(state.book, start_idx)
 
     async def on_chapter_active(e) -> None:
-        if state.is_playing or not state.continuous_scroll:
+        if in_library or state.is_playing or not state.continuous_scroll:
             return
         ch_idx = e.args.get("chapter_idx")
         if isinstance(ch_idx, int) and 0 <= ch_idx < len(state.book.chapters) and ch_idx != state.chapter_idx:
@@ -1617,6 +1783,8 @@ async def reader_page() -> None:
             client.run_javascript("window.minReader.scrollSidebarToActive();")
 
     async def on_reader_key(e) -> None:
+        if in_library:
+            return
         action = e.args.get("action")
         if action == "prev-page" and state.chapter_idx > 0:
             await render_chapter(state.chapter_idx - 1)
@@ -1663,160 +1831,7 @@ async def reader_page() -> None:
     # --- Layout: Header, Collapsible Sidebar, Reading Canvas, Floating Controls ---
     with ui.left_drawer(value=False, fixed=True).props("width=320").classes("reader-drawer p-0") as drawer:
         with ui.column().classes("sidebar-shell w-full p-3.5 gap-2.5"):
-            # Compact top toolbar: title + Open Book & Settings toggles
-            with ui.row().classes("w-full items-center justify-between no-wrap"):
-                ui.label("Chapters").classes("text-xs font-semibold uppercase tracking-wider opacity-70")
-                with ui.row().classes("items-center gap-1"):
-                    ui.button(
-                        "Open",
-                        icon="upload_file",
-                        on_click=lambda: upload_panel.set_visibility(not upload_panel.visible),
-                    ).props("flat dense no-caps size=sm").classes("control-pill px-2.5 text-xs")
-                    ui.button(
-                        icon="tune",
-                        on_click=lambda: llm_panel.set_visibility(not llm_panel.visible),
-                    ).props("flat round dense size=sm").tooltip("LLM API & Translation")
-
-            # Collapsible Open Book dropzone (hidden once a book is loaded, or toggled via Open)
-            with ui.column().classes("sidebar-card w-full gap-1.5") as upload_panel:
-                uploader = ui.upload(
-                    label="Drop PDF or EPUB here",
-                    auto_upload=True,
-                    on_upload=handle_upload,
-                ).props('accept=".pdf,.epub" flat bordered hide-upload-btn').classes("w-full compact-upload")
-
-            def _on_llm_url_change(e) -> None:
-                state.llm_url = (e.value or "").strip() or DEFAULT_LLM_URL
-                _save_settings(state)
-
-            def _on_llm_model_change(e) -> None:
-                state.llm_model = (e.value or "").strip()
-                _save_settings(state)
-
-            def _on_llm_key_change(e) -> None:
-                state.llm_api_key = (e.value or "").strip()
-                _save_settings(state)
-
-            # Collapsible LLM API & Translation settings (closed by default to maximize chapter space)
-            with ui.column().classes("sidebar-card w-full gap-2") as llm_panel:
-                ui.label("LLM API & Translation").classes("aa-section-label m-0")
-                ui.input(
-                    label="Base URL",
-                    value=state.llm_url,
-                    on_change=_on_llm_url_change,
-                ).props("dense outlined").classes("w-full text-xs")
-
-                ui.input(
-                    label="Model (optional)",
-                    value=state.llm_model,
-                    on_change=_on_llm_model_change,
-                ).props("dense outlined").classes("w-full text-xs")
-
-                ui.input(
-                    label="API Key (optional)",
-                    value=state.llm_api_key,
-                    password=True,
-                    password_toggle_button=True,
-                    on_change=_on_llm_key_change,
-                ).props("dense outlined").classes("w-full text-xs")
-
-                ui.select(
-                    label="PDF Translation",
-                    options=LANGUAGE_OPTIONS,
-                    value=state.target_language,
-                    on_change=on_language_change,
-                ).props("dense outlined options-dense").classes("w-full text-xs")
-
-                def _on_bg_parse_change(e) -> None:
-                    state.background_parse = bool(e.value)
-                    _save_settings(state)
-                    if state.book.source_format == "pdf":
-                        if state.background_parse:
-                            _enqueue_full_book(state.book)
-                        else:
-                            pending_pages.clear()
-                            _update_header_status()
-
-                ui.switch(
-                    "Background-parse full book",
-                    value=state.background_parse,
-                    on_change=_on_bg_parse_change,
-                ).props("dense size=xs color=primary").classes("text-xs opacity-85")
-
-                ui.separator().classes("my-1 opacity-20")
-                ui.label("Hardcover.app").classes("aa-section-label m-0")
-
-                def _on_hc_token_change(e) -> None:
-                    state.hardcover_token = (e.value or "").strip()
-                    _save_settings(state)
-                    _update_hc_visibility()
-
-                def _on_hc_auto_sync_change(e) -> None:
-                    state.hardcover_auto_sync = bool(e.value)
-                    _save_settings(state)
-
-                async def _test_hc_token() -> None:
-                    try:
-                        username = await verify_token_async(state.hardcover_token)
-                        ui.notify(f"Connected to Hardcover as @{username}", type="positive")
-                    except Exception as exc:
-                        ui.notify(f"Hardcover error: {exc}", type="negative")
-
-                with ui.row().classes("w-full items-center gap-1 no-wrap"):
-                    ui.input(
-                        label="API Token (optional)",
-                        value=state.hardcover_token,
-                        password=True,
-                        password_toggle_button=True,
-                        on_change=_on_hc_token_change,
-                    ).props("dense outlined").classes("flex-1 text-xs")
-                    ui.button("Test", on_click=_test_hc_token).props(
-                        "flat dense no-caps size=sm"
-                    ).classes("control-pill px-2 text-xs")
-
-                ui.switch(
-                    "Auto-link & sync",
-                    value=state.hardcover_auto_sync,
-                    on_change=_on_hc_auto_sync_change,
-                ).props("dense size=xs color=primary").classes("text-xs opacity-85")
-
-                ui.separator().classes("my-1 opacity-20")
-                ui.label("Pocket TTS").classes("aa-section-label m-0")
-
-                def _on_hf_token_change(e) -> None:
-                    state.hf_token = (e.value or "").strip()
-                    _save_settings(state)
-                    tts_engine.set_hf_token(state.hf_token)
-                    state.loaded_synth = None
-
-                async def _test_hf_token() -> None:
-                    try:
-                        username, has_cloning = await verify_hf_token_async(state.hf_token)
-                        if has_cloning is True:
-                            ui.notify(f"Connected to Hugging Face as @{username} (voice cloning unlocked)", type="positive")
-                        elif has_cloning is False:
-                            ui.notify(
-                                f"Connected as @{username}, but accept kyutai/pocket-tts terms on Hugging Face to enable voice cloning",
-                                type="warning",
-                                timeout=8000,
-                            )
-                        else:
-                            ui.notify(f"Connected to Hugging Face as @{username}", type="positive")
-                    except Exception as exc:
-                        ui.notify(f"Hugging Face error: {exc}", type="negative")
-
-                with ui.row().classes("w-full items-center gap-1 no-wrap"):
-                    ui.input(
-                        label="HF Token (voice cloning)",
-                        value=state.hf_token,
-                        password=True,
-                        password_toggle_button=True,
-                        on_change=_on_hf_token_change,
-                    ).props("dense outlined").classes("flex-1 text-xs")
-                    ui.button("Test", on_click=_test_hf_token).props(
-                        "flat dense no-caps size=sm"
-                    ).classes("control-pill px-2 text-xs")
-            llm_panel.set_visibility(False)
+            ui.label("Chapters").classes("text-xs font-semibold uppercase tracking-wider opacity-70")
 
             # In-book search (press / or Ctrl+K)
             search_input = (
@@ -1832,8 +1847,9 @@ async def reader_page() -> None:
                 chapter_list_container = ui.column().classes("w-full gap-0.5 pb-6")
 
     with ui.header(elevated=False).classes("reader-header px-4 py-1.5 items-center justify-between no-wrap"):
-        with ui.row().classes("items-center gap-2.5 min-w-0"):
-            ui.button(icon="menu", on_click=drawer.toggle).props("flat round dense size=sm").tooltip("Library & Chapters")
+        with ui.row().classes("items-center gap-2 min-w-0"):
+            menu_btn = ui.button(icon="menu", on_click=drawer.toggle).props("flat round dense size=sm").tooltip("Chapters")
+            ui.button(icon="library_books", on_click=show_library).props("flat round dense size=sm").tooltip("Library")
             ui.label("minReader").classes("brand-badge hidden sm:inline-block")
             book_title_label = ui.label(state.book.title).classes(
                 "text-sm font-medium truncate max-w-[120px] sm:max-w-[200px] md:max-w-xs opacity-90"
@@ -1849,7 +1865,7 @@ async def reader_page() -> None:
 
         with ui.row().classes("items-center gap-2.5 no-wrap"):
             # View mode segmented pill (Scroll | Page)
-            with ui.element("div").classes("control-pill"):
+            with ui.element("div").classes("control-pill") as view_mode_pill:
                 scroll_mode_btn = ui.button(
                     "Scroll", on_click=lambda: set_scroll_mode(True)
                 ).props("flat dense no-caps").classes(
@@ -1870,7 +1886,7 @@ async def reader_page() -> None:
 
             with ui.button("Aa").props("flat dense no-caps").classes(
                 "control-pill px-3 py-1 text-xs font-semibold"
-            ).tooltip("Typography & Layout"):
+            ).tooltip("Typography & Layout") as aa_btn:
                 with ui.menu().props('anchor="bottom right" self="top right"').classes("aa-menu"):
                     with ui.column().classes("w-full gap-3"):
                         # Font family + local fonts
@@ -1963,7 +1979,7 @@ async def reader_page() -> None:
             hc_btn.set_visibility(False)
 
             # Focus Mode toggle (F key)
-            ui.button(
+            focus_btn = ui.button(
                 icon="fullscreen",
                 on_click=lambda: client.run_javascript("window.minReader.toggleFocusMode();"),
             ).props("flat round dense size=sm").tooltip("Focus mode (F)")
@@ -1995,7 +2011,153 @@ async def reader_page() -> None:
                                                 )
                                     theme_dots[t_name] = card
 
-    with ui.element("div").classes("reader-stage"):
+            # Settings popover (LLM API, Translation, Hardcover.app, Pocket TTS)
+            def _on_llm_url_change(e) -> None:
+                state.llm_url = (e.value or "").strip() or DEFAULT_LLM_URL
+                _save_settings(state)
+
+            def _on_llm_model_change(e) -> None:
+                state.llm_model = (e.value or "").strip()
+                _save_settings(state)
+
+            def _on_llm_key_change(e) -> None:
+                state.llm_api_key = (e.value or "").strip()
+                _save_settings(state)
+
+            def _on_bg_parse_change(e) -> None:
+                state.background_parse = bool(e.value)
+                _save_settings(state)
+                if not in_library and state.book.source_format == "pdf":
+                    if state.background_parse:
+                        _enqueue_full_book(state.book)
+                    else:
+                        pending_pages.clear()
+                        _update_header_status()
+
+            def _on_hc_token_change(e) -> None:
+                state.hardcover_token = (e.value or "").strip()
+                _save_settings(state)
+                _update_hc_visibility()
+
+            def _on_hc_auto_sync_change(e) -> None:
+                state.hardcover_auto_sync = bool(e.value)
+                _save_settings(state)
+
+            async def _test_hc_token() -> None:
+                try:
+                    username = await verify_token_async(state.hardcover_token)
+                    ui.notify(f"Connected to Hardcover as @{username}", type="positive")
+                except Exception as exc:
+                    ui.notify(f"Hardcover error: {exc}", type="negative")
+
+            def _on_hf_token_change(e) -> None:
+                state.hf_token = (e.value or "").strip()
+                _save_settings(state)
+                tts_engine.set_hf_token(state.hf_token)
+                state.loaded_synth = None
+
+            async def _test_hf_token() -> None:
+                try:
+                    username, has_cloning = await verify_hf_token_async(state.hf_token)
+                    if has_cloning is True:
+                        ui.notify(f"Connected to Hugging Face as @{username} (voice cloning unlocked)", type="positive")
+                    elif has_cloning is False:
+                        ui.notify(
+                            f"Connected as @{username}, but accept kyutai/pocket-tts terms on Hugging Face to enable voice cloning",
+                            type="warning",
+                            timeout=8000,
+                        )
+                    else:
+                        ui.notify(f"Connected to Hugging Face as @{username}", type="positive")
+                except Exception as exc:
+                    ui.notify(f"Hugging Face error: {exc}", type="negative")
+
+            with ui.button(icon="tune").props("flat round dense size=sm").tooltip("Settings"):
+                with ui.menu().props('anchor="bottom right" self="top right"').classes("aa-menu settings-menu"):
+                    with ui.column().classes("w-full gap-2"):
+                        ui.label("LLM API & Translation").classes("aa-section-label m-0")
+                        ui.input(
+                            label="Base URL",
+                            value=state.llm_url,
+                            on_change=_on_llm_url_change,
+                        ).props("dense outlined").classes("w-full text-xs")
+
+                        ui.input(
+                            label="Model (optional)",
+                            value=state.llm_model,
+                            on_change=_on_llm_model_change,
+                        ).props("dense outlined").classes("w-full text-xs")
+
+                        ui.input(
+                            label="API Key (optional)",
+                            value=state.llm_api_key,
+                            password=True,
+                            password_toggle_button=True,
+                            on_change=_on_llm_key_change,
+                        ).props("dense outlined").classes("w-full text-xs")
+
+                        ui.select(
+                            label="PDF Translation",
+                            options=LANGUAGE_OPTIONS,
+                            value=state.target_language,
+                            on_change=on_language_change,
+                        ).props("dense outlined options-dense").classes("w-full text-xs")
+
+                        ui.switch(
+                            "Background-parse full book",
+                            value=state.background_parse,
+                            on_change=_on_bg_parse_change,
+                        ).props("dense size=xs color=primary").classes("text-xs opacity-85")
+
+                        ui.separator().classes("my-1 opacity-20")
+                        ui.label("Hardcover.app").classes("aa-section-label m-0")
+
+                        with ui.row().classes("w-full items-center gap-1 no-wrap"):
+                            ui.input(
+                                label="API Token (optional)",
+                                value=state.hardcover_token,
+                                password=True,
+                                password_toggle_button=True,
+                                on_change=_on_hc_token_change,
+                            ).props("dense outlined").classes("flex-1 text-xs")
+                            ui.button("Test", on_click=_test_hc_token).props(
+                                "flat dense no-caps size=sm"
+                            ).classes("control-pill px-2 text-xs")
+
+                        ui.switch(
+                            "Auto-link & sync",
+                            value=state.hardcover_auto_sync,
+                            on_change=_on_hc_auto_sync_change,
+                        ).props("dense size=xs color=primary").classes("text-xs opacity-85")
+
+                        ui.separator().classes("my-1 opacity-20")
+                        ui.label("Pocket TTS").classes("aa-section-label m-0")
+
+                        with ui.row().classes("w-full items-center gap-1 no-wrap"):
+                            ui.input(
+                                label="HF Token (voice cloning)",
+                                value=state.hf_token,
+                                password=True,
+                                password_toggle_button=True,
+                                on_change=_on_hf_token_change,
+                            ).props("dense outlined").classes("flex-1 text-xs")
+                            ui.button("Test", on_click=_test_hf_token).props(
+                                "flat dense no-caps size=sm"
+                            ).classes("control-pill px-2 text-xs")
+
+    # Library landing page (cached books + quick dropzone)
+    with ui.column().classes("library-view") as library_view:
+        ui.label("Library").classes("text-2xl font-bold tracking-tight")
+
+        library_uploader = ui.upload(
+            label="Drop a PDF or EPUB here to start reading",
+            auto_upload=True,
+            on_upload=handle_upload,
+        ).props('accept=".pdf,.epub" flat bordered hide-upload-btn').classes("w-full compact-upload")
+
+        library_grid = ui.element("div").classes("library-grid")
+
+    with ui.element("div").classes("reader-stage") as reader_stage:
         with ui.element("div").classes("page-nav-zone").props('title="Previous ([)"').on(
             "click", lambda: render_chapter(state.chapter_idx - 1) if state.chapter_idx > 0 else None
         ) as prev_page_zone:
@@ -2025,7 +2187,7 @@ async def reader_page() -> None:
     lookup_card.set_visibility(False)
 
     # Minimal floating bottom control bar
-    with ui.element("div").classes("floating-bar"):
+    with ui.element("div").classes("floating-bar") as floating_bar:
         play_btn = ui.button(icon="play_arrow", on_click=toggle_play).props("round dense unelevated color=primary")
 
         ui.select(
@@ -2046,10 +2208,8 @@ async def reader_page() -> None:
 
         progress_label = ui.label("").classes("subtle-meta px-1")
 
-    # Initial render
-    refresh_chapter_list()
-    await render_book_view(0)
-    _update_hc_visibility()
+    # Initial render: show Library landing page
+    show_library()
     client.run_javascript(f"window.minReader.applyTheme({json.dumps(state.theme)});")
     _apply_typography()
     asyncio.create_task(_load_voices_async())
