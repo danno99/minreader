@@ -40,21 +40,43 @@ class Sentence:
     paragraph_index: int = 0
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        d: dict[str, Any] = {
             "sentence_id": self.sentence_id,
             "chapter_id": self.chapter_id,
             "text": self.text,
-            "words": [w.to_dict() for w in self.words],
             "paragraph_index": self.paragraph_index,
         }
+        if self.words:
+            w0 = self.words[0].word_id
+            tokens = self.text.split()
+            if len(tokens) == len(self.words) and all(
+                w.word_id == w0 + i and w.text == tok
+                for i, (w, tok) in enumerate(zip(self.words, tokens))
+            ):
+                d["w0"] = w0
+            else:
+                d["words"] = [w.to_dict() for w in self.words]
+        return d
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> Sentence:
+        sid = int(d["sentence_id"])
+        text = str(d["text"])
+        if "words" in d:
+            words = [Word.from_dict(w) for w in d["words"]]
+        elif "w0" in d:
+            w0 = int(d["w0"])
+            words = [
+                Word(word_id=w0 + i, sentence_id=sid, text=tok)
+                for i, tok in enumerate(text.split())
+            ]
+        else:
+            words = []
         return cls(
-            sentence_id=int(d["sentence_id"]),
+            sentence_id=sid,
             chapter_id=int(d["chapter_id"]),
-            text=str(d["text"]),
-            words=[Word.from_dict(w) for w in d.get("words", [])],
+            text=text,
+            words=words,
             paragraph_index=int(d.get("paragraph_index", 0)),
         )
 
@@ -74,10 +96,10 @@ class MediaItem:
 
     def to_dict(self, media_dir: Path | None = None) -> dict[str, Any]:
         if media_dir is not None:
-            media_dir.mkdir(parents=True, exist_ok=True)
             file_name = f"{self.media_id}.{self._extension()}"
             dest = media_dir / file_name
             if not dest.exists():
+                media_dir.mkdir(parents=True, exist_ok=True)
                 tmp = dest.with_suffix(dest.suffix + ".tmp")
                 tmp.write_bytes(self.data)
                 tmp.replace(dest)
@@ -156,6 +178,21 @@ class Chapter:
         return sum(len(sentence.words) for sentence in self.sentences)
 
     def get_word(self, word_id: int) -> Word | None:
+        lo, hi = 0, len(self.sentences) - 1
+        while lo <= hi:
+            mid = (lo + hi) >> 1
+            words = self.sentences[mid].words
+            if not words:
+                break
+            if word_id < words[0].word_id:
+                hi = mid - 1
+            elif word_id > words[-1].word_id:
+                lo = mid + 1
+            else:
+                idx = word_id - words[0].word_id
+                return words[idx] if 0 <= idx < len(words) else None
+        else:
+            return None
         for sentence in self.sentences:
             if sentence.words and sentence.words[0].word_id <= word_id <= sentence.words[-1].word_id:
                 idx = word_id - sentence.words[0].word_id
@@ -199,6 +236,8 @@ class Book:
     pdf_bytes: bytes | None = None  # In-memory only; never written to cache
 
     def to_dict(self, media_dir: Path | None = None) -> dict[str, Any]:
+        if media_dir is not None and self.media:
+            media_dir.mkdir(parents=True, exist_ok=True)
         return {
             "book_id": self.book_id,
             "title": self.title,

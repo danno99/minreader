@@ -101,7 +101,10 @@ def save_cached_book(book: Book, target_language: str = DEFAULT_LANGUAGE) -> Pat
         dest.parent.mkdir(parents=True, exist_ok=True)
         tmp = dest.with_suffix(".json.tmp")
         payload = book.to_dict(media_dir=book_media_dir(book.book_id))
-        tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        tmp.write_text(
+            json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+            encoding="utf-8",
+        )
         tmp.replace(dest)
         return dest
 
@@ -449,6 +452,7 @@ def _chat_completions_url(base_url: str) -> str:
 
 
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>\s*", re.DOTALL | re.IGNORECASE)
+_NO_THINKING_KWARGS_ENDPOINTS: set[str] = set()
 
 
 async def _post_chat_completion_async(
@@ -456,12 +460,16 @@ async def _post_chat_completion_async(
     payload: dict,
     headers: dict[str, str],
 ) -> str:
-    """POST to /chat/completions with thinking disabled, falling back cleanly if a cloud API rejects extra kwargs."""
-    req_payload = {**payload, "chat_template_kwargs": {"enable_thinking": False}}
+    """POST to /chat/completions with thinking disabled, caching fallback if a cloud API rejects extra kwargs."""
     client = _get_http_client()
-    resp = await client.post(endpoint, json=req_payload, headers=headers)
-    if resp.status_code == 400:
+    if endpoint in _NO_THINKING_KWARGS_ENDPOINTS:
         resp = await client.post(endpoint, json=payload, headers=headers)
+    else:
+        req_payload = {**payload, "chat_template_kwargs": {"enable_thinking": False}}
+        resp = await client.post(endpoint, json=req_payload, headers=headers)
+        if resp.status_code == 400:
+            _NO_THINKING_KWARGS_ENDPOINTS.add(endpoint)
+            resp = await client.post(endpoint, json=payload, headers=headers)
     resp.raise_for_status()
     data = resp.json()
     content = str((data.get("choices") or [{}])[0].get("message", {}).get("content", "") or "")
@@ -469,7 +477,7 @@ async def _post_chat_completion_async(
 
 
 async def _vlm_parse_page_async(
-    page_png: bytes,
+    page_jpg: bytes,
     vlm_url: str = DEFAULT_VLM_URL,
     target_language: str = DEFAULT_LANGUAGE,
     num_images: int = 0,
@@ -482,14 +490,9 @@ async def _vlm_parse_page_async(
         if target_language and target_language.lower() != "original"
         else "Keep the text in its original language."
     )
-    figure_clause = (
-        f"- This page has {num_images} embedded image(s)/screenshot(s). Output a standalone line [[FIGURE]] at the exact spot where each image appears (even at the very top of the page), followed by its italicized caption if present. Do not transcribe text inside screenshots.\n"
-        if num_images > 0
-        else ""
-    )
-    prompt = (
-        "Convert this document page into clean, faithful Markdown in top-to-bottom reading order.\n"
-        f"{figure_clause}"
+    # Keep instructions in a static system message so llama-server reuses the KV prompt cache across pages.
+    system_prompt = (
+        "You convert document pages into clean, faithful Markdown in top-to-bottom reading order.\n"
         "- Merge wrapped prose lines and de-hyphenate split words into smooth sentences.\n"
         "- Use Markdown headings (`#` for chapter titles, `##` for major sections, `###` for subsections) for every heading—never leave headings as plain paragraphs.\n"
         "- Preserve **bold**, *italic*, inline `code` (for commands, filenames, keys, and identifiers), lists, tables, and `>` blockquotes for NOTE/TIP/WARNING callout boxes.\n"
@@ -499,21 +502,29 @@ async def _vlm_parse_page_async(
         "- If the page is blank, output an empty string.\n"
         "- Output ONLY the raw Markdown—no commentary, and do NOT wrap the whole page in a ```markdown fence."
     )
+    user_text = (
+        f"Convert this page to Markdown. This page has {num_images} embedded image(s)/screenshot(s): "
+        "output a standalone line [[FIGURE]] at the exact spot where each image appears (even at the very top of the page), "
+        "followed by its italicized caption if present. Do not transcribe text inside screenshots."
+        if num_images > 0
+        else "Convert this page to Markdown."
+    )
 
-    b64_img = base64.b64encode(page_png).decode("ascii")
+    b64_img = base64.b64encode(page_jpg).decode("ascii")
     endpoint = _chat_completions_url(vlm_url)
     payload: dict = {
         "messages": [
+            {"role": "system", "content": system_prompt},
             {
                 "role": "user",
                 "content": [
-                    {"type": "text", "text": prompt},
+                    {"type": "text", "text": user_text},
                     {
                         "type": "image_url",
                         "image_url": {"url": f"data:image/jpeg;base64,{b64_img}"},
                     },
                 ],
-            }
+            },
         ],
         "temperature": 0.1,
         "frequency_penalty": 0.2,
@@ -758,7 +769,8 @@ async def parse_pdf_page_async(
                 vlm_model=vlm_model,
                 vlm_api_key=vlm_api_key,
             )
-        chapter = _build_chapter_from_markdown(
+        chapter = await asyncio.to_thread(
+            _build_chapter_from_markdown,
             page_idx,
             existing.title,
             md_text,

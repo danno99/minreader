@@ -13,6 +13,7 @@
     scrollCheckTimer: null,
     focusPeekTimer: null,
     lastReportedChapter: null,
+    sections: null,
     requestedChapters: new Set(),
     suppressObserverUntil: 0,
   };
@@ -209,7 +210,10 @@
 
     checkVisibleUnparsed() {
       if (performance.now() < state.suppressObserverUntil) return;
-      const sections = document.querySelectorAll('.reader-section');
+      if (!state.sections || !state.sections.length || !state.sections[0].isConnected) {
+        state.sections = document.querySelectorAll('.reader-section');
+      }
+      const sections = state.sections;
       const n = sections.length;
       if (!n) return;
 
@@ -284,6 +288,7 @@
     initScrollObserver() {
       state.requestedChapters.clear();
       state.lastReportedChapter = null;
+      state.sections = document.querySelectorAll('.reader-section');
     },
 
     applyTheme(theme) {
