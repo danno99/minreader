@@ -135,6 +135,7 @@ class TTSEngine:
         self._cache_lock = threading.Lock()
         self._cache: OrderedDict[str, SynthesizedSentence] = OrderedDict()
         self._in_flight: set[str] = set()
+        self._prefetch_epoch = 0
         self._voice_states: dict[str, Any] = {}
         self._custom_voice_paths: dict[str, Path] = {}
         self._hf_token: str = DEFAULT_HF_TOKEN.strip()
@@ -325,6 +326,7 @@ class TTSEngine:
         cached = self.get_cached(key)
         if cached is not None:
             return cached
+        self._prefetch_epoch += 1
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(
             self._executor,
@@ -352,8 +354,12 @@ class TTSEngine:
                 return
             self._in_flight.add(key)
 
+        epoch = self._prefetch_epoch
+
         def _worker() -> None:
             try:
+                if epoch != self._prefetch_epoch:
+                    return
                 self.synthesize_sentence(book_id, chapter_id, sentence, voice=voice)
             except Exception as exc:
                 logger.warning("Prefetch failed for sentence %s: %s", sentence.sentence_id, exc)

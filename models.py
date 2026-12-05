@@ -21,13 +21,6 @@ class Word:
     sentence_id: int
     text: str
 
-    def to_dict(self) -> dict[str, Any]:
-        return {"word_id": self.word_id, "sentence_id": self.sentence_id, "text": self.text}
-
-    @classmethod
-    def from_dict(cls, d: dict[str, Any]) -> Word:
-        return cls(word_id=int(d["word_id"]), sentence_id=int(d["sentence_id"]), text=str(d["text"]))
-
 
 @dataclass(slots=True)
 class Sentence:
@@ -40,43 +33,24 @@ class Sentence:
     paragraph_index: int = 0
 
     def to_dict(self) -> dict[str, Any]:
-        d: dict[str, Any] = {
+        return {
             "sentence_id": self.sentence_id,
             "chapter_id": self.chapter_id,
             "text": self.text,
+            "w0": self.words[0].word_id if self.words else 0,
             "paragraph_index": self.paragraph_index,
         }
-        if self.words:
-            w0 = self.words[0].word_id
-            tokens = self.text.split()
-            if len(tokens) == len(self.words) and all(
-                w.word_id == w0 + i and w.text == tok
-                for i, (w, tok) in enumerate(zip(self.words, tokens))
-            ):
-                d["w0"] = w0
-            else:
-                d["words"] = [w.to_dict() for w in self.words]
-        return d
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> Sentence:
         sid = int(d["sentence_id"])
         text = str(d["text"])
-        if "words" in d:
-            words = [Word.from_dict(w) for w in d["words"]]
-        elif "w0" in d:
-            w0 = int(d["w0"])
-            words = [
-                Word(word_id=w0 + i, sentence_id=sid, text=tok)
-                for i, tok in enumerate(text.split())
-            ]
-        else:
-            words = []
+        w0 = int(d.get("w0", 0))
         return cls(
             sentence_id=sid,
             chapter_id=int(d["chapter_id"]),
             text=text,
-            words=words,
+            words=[Word(word_id=w0 + i, sentence_id=sid, text=tok) for i, tok in enumerate(text.split())],
             paragraph_index=int(d.get("paragraph_index", 0)),
         )
 
@@ -183,21 +157,13 @@ class Chapter:
             mid = (lo + hi) >> 1
             words = self.sentences[mid].words
             if not words:
-                break
+                return None
             if word_id < words[0].word_id:
                 hi = mid - 1
             elif word_id > words[-1].word_id:
                 lo = mid + 1
             else:
-                idx = word_id - words[0].word_id
-                return words[idx] if 0 <= idx < len(words) else None
-        else:
-            return None
-        for sentence in self.sentences:
-            if sentence.words and sentence.words[0].word_id <= word_id <= sentence.words[-1].word_id:
-                idx = word_id - sentence.words[0].word_id
-                if 0 <= idx < len(sentence.words):
-                    return sentence.words[idx]
+                return words[word_id - words[0].word_id]
         return None
 
     def to_dict(self) -> dict[str, Any]:
