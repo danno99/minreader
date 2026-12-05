@@ -71,19 +71,19 @@ Open **http://127.0.0.1:7777** in your browser, open the left sidebar, and drop 
 
 minReader uses a single OpenAI-compatible `/v1/chat/completions` endpoint for both **PDF-to-Markdown parsing (vision)** and **Local Dictionary / "Explain This" lookups (chat)**. To use all features, choose a model that supports **both vision and general chat**.
 
-By default, minReader connects to `http://localhost:9000`. Configure the URL, model name, and optional API key in the sidebar **Tune → LLM API & Translation** panel (or via environment variables).
+By default, minReader connects to `http://localhost:8080`. Configure the URL, model name, and optional API key in the sidebar **Tune → LLM API & Translation** panel (or via environment variables).
 
 ### Local `llama-server` Examples
 
 ```bash
 # Standalone all-rounder: Qwen3-VL-8B (~7–8 GB VRAM, 2 parallel slots × 16k context)
-llama-server -hf unsloth/Qwen3-VL-8B-Instruct-GGUF:Q4_K_M --port 9000 --ctx-size 32768 --parallel 2
+llama-server -hf unsloth/Qwen3-VL-8B-Instruct-GGUF:Q4_K_M --port 8080 --ctx-size 32768 --parallel 2
 
 # Lighter / faster: Qwen3-VL-4B (~4–5 GB VRAM)
-llama-server -hf unsloth/Qwen3-VL-4B-Instruct-GGUF:Q4_K_M --port 9000 --ctx-size 32768 --parallel 2
+llama-server -hf unsloth/Qwen3-VL-4B-Instruct-GGUF:Q4_K_M --port 8080 --ctx-size 32768 --parallel 2
 ```
 
-- **Choosing a model:** General-purpose multimodal chat models work best—such as **Qwen4-35B-A3B** (with its `mmproj` loaded, e.g. via `llama-server` router), **Qwen3-VL-8B**, or **Qwen3-VL-4B**. Avoid pure OCR-only models if you want reliable `[[FIGURE]]` placement, translation, and "Explain This" explanations.
+- **Choosing a model:** Use a general-purpose multimodal chat model with vision enabled—such as **Qwen4-35B-A3B** (with its `mmproj` loaded, e.g. via `llama-server` router), **Qwen3-VL-8B**, or **Qwen3-VL-4B**.
 - **Thinking / reasoning models:** minReader automatically disables reasoning on API calls (`chat_template_kwargs: {"enable_thinking": false}`, with automatic fallback for strict cloud APIs) so parsing and lookups stay fast.
 - **Router mode & cloud APIs:** For `llama-server` router, Gemini, OpenRouter, or Groq, set **Base URL**, **Model**, and (for cloud providers) **API Key** in the **Tune** panel or via `MINREADER_LLM_URL`, `MINREADER_LLM_MODEL`, and `MINREADER_LLM_API_KEY`.
 
@@ -156,7 +156,7 @@ find /tmp/tts-voices -name "*.wav" -exec cp {} ~/.cache/minreader/voices/ \;
 | :--- | :--- | :--- | :--- |
 | `--host` | `MINREADER_HOST` | `127.0.0.1` | Host interface to bind |
 | `--port` | `MINREADER_PORT` | `7777` | Port for the web UI |
-| `--llm-url` | `MINREADER_LLM_URL` | `http://localhost:9000` | OpenAI-compatible multimodal LLM base URL |
+| `--llm-url` | `MINREADER_LLM_URL` | `http://localhost:8080` | OpenAI-compatible multimodal LLM base URL |
 | — | `MINREADER_LLM_MODEL` | *(empty)* | Model name (optional for standalone `llama-server`, required for router/cloud) |
 | — | `MINREADER_LLM_API_KEY` | *(empty)* | Bearer API key for cloud providers |
 | — | `MINREADER_LLM_PARALLEL` | `2` | Max concurrent PDF page requests |

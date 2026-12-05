@@ -29,7 +29,7 @@ from ebooklib import epub
 
 from models import CACHE_ROOT, Book, Chapter, ContentBlock, MediaItem, Sentence, Word
 
-DEFAULT_LLM_URL = os.environ.get("MINREADER_LLM_URL", "http://localhost:9000")
+DEFAULT_LLM_URL = os.environ.get("MINREADER_LLM_URL", "http://localhost:8080")
 DEFAULT_LLM_MODEL = os.environ.get("MINREADER_LLM_MODEL", "")
 DEFAULT_LLM_API_KEY = os.environ.get("MINREADER_LLM_API_KEY", "")
 DEFAULT_LANGUAGE = "Original"
