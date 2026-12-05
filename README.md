@@ -10,7 +10,7 @@ A minimal, distraction-free, 100% Python **PDF & EPUB read-along web application
 - **Code-Aware Read-Along:** Fenced code blocks and standalone code lines are rendered cleanly on screen with monospace styling while **automatically skipped by TTS**, so technical books read smoothly without narrating raw syntax.
 - **Inline Images & Figure Captions:** Extracts and displays embedded images from both PDFs (decoded to browser-safe RGB PNGs, ordered top-to-bottom) and EPUBs inline with their aligned figure captions.
 - **Grouped Chapter Sidebar:** Automatically groups PDF pages into collapsible chapter dropdowns from the PDF Table of Contents (or 10-page sections when no TOC exists)—never a flat `Page 1..400` list. Single-page chapters render directly without a dropdown, and live `●`/`○` dots show which pages are parsed.
-- **Fast Startup + Live Priority Queue:** Parses pages in parallel (`MINREADER_VLM_PARALLEL`, default `2`) using a priority queue centered on your current reading position, with a live header queue indicator (`[ ● 5  ● 6 ‹‹ 7 ‹ 8 ]`) that dynamically re-orders as you navigate without cancelling in-flight work—plus an optional **Background-parse full book** toggle in the Tune panel (off by default) to steadily parse the entire PDF in the background.
+- **Fast Startup + Live Priority Queue:** Parses pages in parallel (`MINREADER_VLM_PARALLEL`, default `2`) using a priority queue centered on your current reading position, with a live header queue indicator (`[ ● 5  ● 6 ‹‹ 7 ‹ 8 ]`) that dynamically re-orders as you navigate and preempts speculative background pages when you jump to an unparsed page or run a word lookup—plus an optional **Background-parse full book** toggle in the Tune panel (off by default) to steadily parse the entire PDF in the background.
 - **Local Dictionary & "Explain This":** Double-click any word (or drag-select any phrase/code snippet → `✦ Explain`) for an instant context-aware definition or plain-English explanation from your already-running local `llama-server` / vision API.
 - **In-Book Search:** Press `/` or `Ctrl+K` (or use the sidebar search box) to search across all parsed pages/chapters with highlighted snippets and instant jump-to-match.
 - **Hardcover.app Sync (Optional):** Paste your personal API token from `hardcover.app/settings` (or set `MINREADER_HARDCOVER_TOKEN`) to auto-link books on open, auto-resume to your saved Hardcover page, and sync progress (`Currently Reading` / page % / `Finished`) when you pause TTS, finish a page/chapter, or click **Sync Now** (zero API calls while scrolling).
@@ -67,8 +67,8 @@ llama-server -hf unsloth/Qwen3-VL-8B-Instruct-GGUF:Q4_K_M --port 9000 --ctx-size
 llama-server -hf unsloth/Qwen3-VL-4B-Instruct-GGUF:Q4_K_M --port 9000 --ctx-size 32768 --parallel 2
 ```
 
-- **Choosing a local model:** **Qwen3-VL-8B** is the best general-purpose choice—it follows Markdown structure, inline `[[FIGURE]]` placement, and live translation well. For dense scanned or multi-column academic PDFs, specialized PDF-to-Markdown GGUF models like **olmOCR-2-7B** or **Nanonets-OCR2-3B** also work as drop-in replacements (though pure OCR models may ignore custom `[[FIGURE]]` placement and translation prompts).
-- **Cloud OpenAI-compatible APIs:** You can point minReader at Gemini, OpenRouter, Groq, or any `/chat/completions` vision endpoint via the sidebar **Tune** panel or `MINREADER_VLM_URL`, `MINREADER_VLM_MODEL`, and `MINREADER_VLM_API_KEY`.
+- **Choosing a local model:** Any vision-capable model works—either a dedicated VL model (**Qwen3-VL-8B** / **Qwen3-VL-4B**) or a natively multimodal model with its `mmproj` loaded (e.g., **Qwen4-35B-A3B** via `llama-server` router). Specialized PDF-to-Markdown GGUF models like **olmOCR-2-7B** or **Nanonets-OCR2-3B** also work as drop-in replacements (though pure OCR models may ignore custom `[[FIGURE]]` placement and translation prompts). Reasoning/thinking is automatically disabled on API calls (`chat_template_kwargs: {"enable_thinking": false}`, with automatic fallback for strict cloud APIs).
+- **Cloud OpenAI-compatible APIs & llama-server router:** Point minReader at Gemini, OpenRouter, Groq, or a local `llama-server` router via the sidebar **Tune** panel or `MINREADER_VLM_URL`, `MINREADER_VLM_MODEL`, and `MINREADER_VLM_API_KEY`.
 
 ---
 
@@ -93,7 +93,7 @@ Then open **http://127.0.0.1:7777** in your browser.
 | `--vlm-url` | `MINREADER_VLM_URL` | `http://localhost:9000` | OpenAI-compatible vision API base URL |
 | — | `MINREADER_VLM_MODEL` | *(empty)* | Vision model name (optional for local `llama-server`) |
 | — | `MINREADER_VLM_API_KEY` | *(empty)* | Bearer API key for cloud providers (Gemini, OpenRouter, Groq, etc.) |
-| — | `MINREADER_DATA_DIR` | `~/.cache/minreader` | Root directory for all persisted data (cache, models, voices, settings) |
+| — | `MINREADER_DATA_DIR` | `~/.cache/minreader` | Root directory for all persisted data (cache, voices, settings) |
 | — | `MINREADER_CACHE_DIR` | `~/.cache/minreader/books` | Directory for SHA-256 parsed-book JSON cache |
 | — | `MINREADER_VOICES_DIR` | `~/.cache/minreader/voices` | Optional custom `.wav`/`.mp3`/`.safetensors` voice prompts for Pocket TTS |
 | — | `HF_TOKEN` | *(empty)* | Optional Hugging Face token for Pocket TTS voice cloning (can also be set in the Tune panel) |
@@ -151,7 +151,7 @@ The 8 built-in Pocket TTS voices (`alba`, `marius`, `javert`, `jean`, `fantine`,
 To use custom `.wav` voices (or Kyutai's official voice pack):
 
 1. **Accept the model terms (one-time):** Visit [huggingface.co/kyutai/pocket-tts](https://huggingface.co/kyutai/pocket-tts) and click **Agree**.
-2. **Add a Hugging Face Read token:** Create a free Read token at [huggingface.co/settings/tokens](https://huggingface.co/settings/tokens) (`hf_...`) and paste it into the sidebar **Tune → Pocket TTS → Hugging Face Token** field (persisted in `settings.json`, works both locally and in Docker/Podman — or pass `HF_TOKEN=hf_...` as an env var).
+2. **Add a Hugging Face Read token:** Create a free Read token at [huggingface.co/settings/tokens](https://huggingface.co/settings/tokens) (`hf_...`), paste it into the sidebar **Tune → Pocket TTS → HF Token** field, and click **Test** to verify access to the voice-cloning weights (persisted in `settings.json`, works both locally and in Docker/Podman — or pass `HF_TOKEN=hf_...` as an env var).
 3. **Drop `.wav` files into `~/.cache/minreader/voices/`:** Any clean 5–15 second `.wav` file placed there appears in the voice selector after refreshing the browser.
 
 To download Kyutai's official `.wav` voice pack (`kyutai/tts-voices`) cleanly without `git-lfs` pointer issues:
@@ -188,7 +188,7 @@ Everything persisted lives under `~/.cache/minreader/` (on Windows: `%USERPROFIL
 ├── hardcover.py             # Optional async Hardcover.app GraphQL client (book linking & reading progress sync)
 ├── models.py                # Dataclasses & JSON serialization (Book, Chapter, Sentence, Word, MediaItem, WordTiming)
 ├── tests/
-│   └── test_core.py         # Unit tests for serialization, chapter grouping, caching, and TTS dash normalization
+│   └── test_core.py         # Unit tests for serialization, chapter grouping, caching, Markdown spans, and TTS text rules
 ├── .github/workflows/
 │   └── test.yml             # GitHub Actions CI running unit tests on push/PR
 ├── Dockerfile               # Container image using uv layer caching
