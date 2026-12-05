@@ -31,9 +31,9 @@ from hardcover import (
 from models import CACHE_ROOT, Book, Chapter, MediaItem, Sentence
 from parser import (
     DEFAULT_LANGUAGE,
-    DEFAULT_VLM_API_KEY,
-    DEFAULT_VLM_MODEL,
-    DEFAULT_VLM_URL,
+    DEFAULT_LLM_API_KEY,
+    DEFAULT_LLM_MODEL,
+    DEFAULT_LLM_URL,
     create_demo_book,
     explain_selection_async,
     load_cached_book,
@@ -50,7 +50,7 @@ tts_engine = TTSEngine()
 # In-memory store for extracted PDF/EPUB images served via /api/media/{media_id}.
 media_store: dict[str, MediaItem] = {}
 # Max concurrent VLM page requests (matches llama-server --parallel slots).
-VLM_PARALLEL = max(1, int(os.environ.get("MINREADER_VLM_PARALLEL", "2")))
+LLM_PARALLEL = max(1, int(os.environ.get("MINREADER_LLM_PARALLEL", "2")))
 # Persisted UI preferences (never stores reading position).
 SETTINGS_PATH = Path(
     os.environ.get("MINREADER_SETTINGS_PATH", str(CACHE_ROOT / "settings.json"))
@@ -68,9 +68,9 @@ _SETTING_KEYS = (
     "para_style",
     "two_column",
     "continuous_scroll",
-    "vlm_url",
-    "vlm_model",
-    "vlm_api_key",
+    "llm_url",
+    "llm_model",
+    "llm_api_key",
     "target_language",
     "background_parse",
     "hardcover_token",
@@ -277,9 +277,9 @@ class ReaderState:
     para_style: str = "spaced"
     two_column: bool = False
     continuous_scroll: bool = True
-    vlm_url: str = field(default_factory=lambda: DEFAULT_VLM_URL)
-    vlm_model: str = field(default_factory=lambda: DEFAULT_VLM_MODEL)
-    vlm_api_key: str = field(default_factory=lambda: DEFAULT_VLM_API_KEY)
+    llm_url: str = field(default_factory=lambda: DEFAULT_LLM_URL)
+    llm_model: str = field(default_factory=lambda: DEFAULT_LLM_MODEL)
+    llm_api_key: str = field(default_factory=lambda: DEFAULT_LLM_API_KEY)
     target_language: str = DEFAULT_LANGUAGE
     background_parse: bool = False
     hardcover_token: str = field(default_factory=lambda: DEFAULT_HARDCOVER_TOKEN)
@@ -323,7 +323,7 @@ async def reader_page() -> None:
         did_set_busy = not tts_engine.is_loaded
         if did_set_busy:
             header_status_label.set_text("Loading TTS model...")
-            _set_vlm_busy(1)
+            _set_llm_busy(1)
         try:
             loaded_voices = await asyncio.to_thread(tts_engine.get_voices)
             if loaded_voices:
@@ -335,7 +335,7 @@ async def reader_page() -> None:
             ui.notify(f"TTS model warning: {exc}", type="warning", timeout=8000)
         finally:
             if did_set_busy:
-                _set_vlm_busy(-1)
+                _set_llm_busy(-1)
             _update_header_status()
 
     # --- Helper callbacks ---
@@ -559,17 +559,17 @@ async def reader_page() -> None:
     chapter_expansions: dict[int, ui.expansion] = {}
     active_chapter_btn_idx: int | None = None
     book_generation = 0
-    inflight_vlm_count = 0
+    inflight_llm_count = 0
     lookup_inflight = 0
 
     def _queue_priority_key(page_idx: int) -> tuple[int, int]:
         return (abs(page_idx - state.chapter_idx), 0 if page_idx >= state.chapter_idx else 1)
 
-    def _set_vlm_busy(delta: int) -> None:
-        nonlocal inflight_vlm_count
-        inflight_vlm_count = max(0, inflight_vlm_count + delta)
+    def _set_llm_busy(delta: int) -> None:
+        nonlocal inflight_llm_count
+        inflight_llm_count = max(0, inflight_llm_count + delta)
         try:
-            header_spinner.set_visibility(inflight_vlm_count > 0)
+            header_spinner.set_visibility(inflight_llm_count > 0)
         except Exception:
             pass
 
@@ -637,10 +637,10 @@ async def reader_page() -> None:
             await asyncio.gather(*cancelled, return_exceptions=True)
 
     def _pump_queue(book: Book) -> None:
-        """Fill free VLM_PARALLEL slots with whichever queued pages are closest to state.chapter_idx."""
+        """Fill free LLM_PARALLEL slots with whichever queued pages are closest to state.chapter_idx."""
         if state.book is not book or book.source_format != "pdf":
             return
-        while lookup_inflight == 0 and len(active_workers) < VLM_PARALLEL and pending_pages:
+        while lookup_inflight == 0 and len(active_workers) < LLM_PARALLEL and pending_pages:
             next_page = min(pending_pages, key=_queue_priority_key)
             pending_pages.discard(next_page)
             if not (0 <= next_page < len(book.chapters)) or book.chapters[next_page].is_parsed:
@@ -657,11 +657,11 @@ async def reader_page() -> None:
             pass
 
     def _schedule_batch(book: Book, start_idx: int) -> list[int]:
-        """Enqueue a VLM_PARALLEL-sized batch into the priority queue and pump workers."""
+        """Enqueue a LLM_PARALLEL-sized batch into the priority queue and pump workers."""
         if book.source_format != "pdf" or not (0 <= start_idx < len(book.chapters)):
             return []
         targets = [
-            i for i in range(start_idx, min(len(book.chapters), start_idx + VLM_PARALLEL))
+            i for i in range(start_idx, min(len(book.chapters), start_idx + LLM_PARALLEL))
             if not book.chapters[i].is_parsed
         ]
         for i in targets:
@@ -680,16 +680,16 @@ async def reader_page() -> None:
         _pump_queue(book)
 
     async def _run_page_worker(book: Book, page_idx: int) -> None:
-        _set_vlm_busy(1)
+        _set_llm_busy(1)
         err: BaseException | None = None
         try:
             await parse_pdf_page_async(
                 book,
                 page_idx,
-                vlm_url=state.vlm_url,
+                llm_url=state.llm_url,
                 target_language=state.target_language,
-                vlm_model=state.vlm_model,
-                vlm_api_key=state.vlm_api_key,
+                llm_model=state.llm_model,
+                llm_api_key=state.llm_api_key,
             )
             media_store.update(book.media)
             if state.book is book:
@@ -714,7 +714,7 @@ async def reader_page() -> None:
             err = exc
             logger.warning("Page %d parse failed: %s", page_idx + 1, exc)
         finally:
-            _set_vlm_busy(-1)
+            _set_llm_busy(-1)
             if page_idx in in_progress_pages:
                 in_progress_pages.remove(page_idx)
             if active_workers.get(page_idx) is asyncio.current_task():
@@ -729,7 +729,7 @@ async def reader_page() -> None:
                     pass
 
     async def _parse_page(book: Book, page_idx: int) -> None:
-        """Enqueue a VLM_PARALLEL batch starting at page_idx and await only page_idx itself."""
+        """Enqueue a LLM_PARALLEL batch starting at page_idx and await only page_idx itself."""
         _schedule_batch(book, page_idx)
         if not (0 <= page_idx < len(book.chapters)) or book.chapters[page_idx].is_parsed:
             return
@@ -1280,10 +1280,10 @@ async def reader_page() -> None:
             answer_html = await explain_selection_async(
                 sel,
                 context=ctx,
-                vlm_url=state.vlm_url,
+                llm_url=state.llm_url,
                 target_language=state.target_language,
-                vlm_model=state.vlm_model,
-                vlm_api_key=state.vlm_api_key,
+                llm_model=state.llm_model,
+                llm_api_key=state.llm_api_key,
             )
         except Exception as exc:
             if my_gen != lookup_generation:
@@ -1595,7 +1595,7 @@ async def reader_page() -> None:
             end_idx = ch_idx
             while end_idx < state.chapter_idx - 1 and not state.book.chapters[end_idx + 1].is_parsed:
                 end_idx += 1
-            start_idx = max(0, end_idx - VLM_PARALLEL + 1)
+            start_idx = max(0, end_idx - LLM_PARALLEL + 1)
         else:
             start_idx = ch_idx
             while start_idx > state.chapter_idx + 1 and not state.book.chapters[start_idx - 1].is_parsed:
@@ -1674,8 +1674,8 @@ async def reader_page() -> None:
                     ).props("flat dense no-caps size=sm").classes("control-pill px-2.5 text-xs")
                     ui.button(
                         icon="tune",
-                        on_click=lambda: vlm_panel.set_visibility(not vlm_panel.visible),
-                    ).props("flat round dense size=sm").tooltip("Vision API & Translation")
+                        on_click=lambda: llm_panel.set_visibility(not llm_panel.visible),
+                    ).props("flat round dense size=sm").tooltip("LLM API & Translation")
 
             # Collapsible Open Book dropzone (hidden once a book is loaded, or toggled via Open)
             with ui.column().classes("sidebar-card w-full gap-1.5") as upload_panel:
@@ -1685,39 +1685,39 @@ async def reader_page() -> None:
                     on_upload=handle_upload,
                 ).props('accept=".pdf,.epub" flat bordered hide-upload-btn').classes("w-full compact-upload")
 
-            def _on_vlm_url_change(e) -> None:
-                state.vlm_url = (e.value or "").strip() or DEFAULT_VLM_URL
+            def _on_llm_url_change(e) -> None:
+                state.llm_url = (e.value or "").strip() or DEFAULT_LLM_URL
                 _save_settings(state)
 
-            def _on_vlm_model_change(e) -> None:
-                state.vlm_model = (e.value or "").strip()
+            def _on_llm_model_change(e) -> None:
+                state.llm_model = (e.value or "").strip()
                 _save_settings(state)
 
-            def _on_vlm_key_change(e) -> None:
-                state.vlm_api_key = (e.value or "").strip()
+            def _on_llm_key_change(e) -> None:
+                state.llm_api_key = (e.value or "").strip()
                 _save_settings(state)
 
-            # Collapsible Vision API & Translation settings (closed by default to maximize chapter space)
-            with ui.column().classes("sidebar-card w-full gap-2") as vlm_panel:
-                ui.label("Vision API & Translation").classes("aa-section-label m-0")
+            # Collapsible LLM API & Translation settings (closed by default to maximize chapter space)
+            with ui.column().classes("sidebar-card w-full gap-2") as llm_panel:
+                ui.label("LLM API & Translation").classes("aa-section-label m-0")
                 ui.input(
                     label="Base URL",
-                    value=state.vlm_url,
-                    on_change=_on_vlm_url_change,
+                    value=state.llm_url,
+                    on_change=_on_llm_url_change,
                 ).props("dense outlined").classes("w-full text-xs")
 
                 ui.input(
                     label="Model (optional)",
-                    value=state.vlm_model,
-                    on_change=_on_vlm_model_change,
+                    value=state.llm_model,
+                    on_change=_on_llm_model_change,
                 ).props("dense outlined").classes("w-full text-xs")
 
                 ui.input(
                     label="API Key (optional)",
-                    value=state.vlm_api_key,
+                    value=state.llm_api_key,
                     password=True,
                     password_toggle_button=True,
-                    on_change=_on_vlm_key_change,
+                    on_change=_on_llm_key_change,
                 ).props("dense outlined").classes("w-full text-xs")
 
                 ui.select(
@@ -1816,7 +1816,7 @@ async def reader_page() -> None:
                     ui.button("Test", on_click=_test_hf_token).props(
                         "flat dense no-caps size=sm"
                     ).classes("control-pill px-2 text-xs")
-            vlm_panel.set_visibility(False)
+            llm_panel.set_visibility(False)
 
             # In-book search (press / or Ctrl+K)
             search_input = (
@@ -2070,9 +2070,9 @@ def _parse_args() -> argparse.Namespace:
         help="Port to serve the web UI on (default: 7777 or MINREADER_PORT)",
     )
     parser.add_argument(
-        "--vlm-url",
+        "--llm-url",
         default=None,
-        help=f"Default llama.cpp server URL for PDF parsing (default: {DEFAULT_VLM_URL} or MINREADER_VLM_URL)",
+        help=f"Default llama.cpp server URL for PDF parsing (default: {DEFAULT_LLM_URL} or MINREADER_LLM_URL)",
     )
     parser.add_argument(
         "--open",
@@ -2084,9 +2084,9 @@ def _parse_args() -> argparse.Namespace:
 
 if __name__ in {"__main__", "__mp_main__"}:
     args = _parse_args()
-    if args.vlm_url:
-        os.environ["MINREADER_VLM_URL"] = args.vlm_url
-        DEFAULT_VLM_URL = args.vlm_url
+    if args.llm_url:
+        os.environ["MINREADER_LLM_URL"] = args.llm_url
+        DEFAULT_LLM_URL = args.llm_url
     ui.run(
         title="minReader",
         host=args.host,

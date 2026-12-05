@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "minreader"
 version = "0.1.0"
-description = "Minimal, distraction-free local PDF & EPUB read-along web app powered by Kyutai Pocket TTS and OpenAI-compatible Vision APIs"
+description = "Minimal, distraction-free local PDF & EPUB read-along web app powered by Kyutai Pocket TTS and OpenAI-compatible Multimodal LLM APIs"
 readme = "README.md"
 requires-python = ">=3.10,<3.14"
 dependencies = [

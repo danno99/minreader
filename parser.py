@@ -1,4 +1,4 @@
-"""Document parser: PDF via local llama.cpp VLM server + PyMuPDF images, EPUB via ebooklib.
+"""Document parser: PDF via OpenAI-compatible multimodal LLM API + PyMuPDF images, EPUB via ebooklib.
 
 Includes SHA-256 parsed-book caching in ~/.cache/minreader/books/{sha256}.json
 (without duplicating source files) and chapter grouping for both EPUB and PDF.
@@ -29,9 +29,9 @@ from ebooklib import epub
 
 from models import CACHE_ROOT, Book, Chapter, ContentBlock, MediaItem, Sentence, Word
 
-DEFAULT_VLM_URL = os.environ.get("MINREADER_VLM_URL", "http://localhost:9000")
-DEFAULT_VLM_MODEL = os.environ.get("MINREADER_VLM_MODEL", "")
-DEFAULT_VLM_API_KEY = os.environ.get("MINREADER_VLM_API_KEY", "")
+DEFAULT_LLM_URL = os.environ.get("MINREADER_LLM_URL", "http://localhost:9000")
+DEFAULT_LLM_MODEL = os.environ.get("MINREADER_LLM_MODEL", "")
+DEFAULT_LLM_API_KEY = os.environ.get("MINREADER_LLM_API_KEY", "")
 DEFAULT_LANGUAGE = "Original"
 CACHE_BOOKS_DIR = Path(
     os.environ.get("MINREADER_CACHE_DIR", str(CACHE_ROOT / "books"))
@@ -476,13 +476,13 @@ async def _post_chat_completion_async(
     return _THINK_BLOCK_RE.sub("", content).strip()
 
 
-async def _vlm_parse_page_async(
+async def _llm_parse_page_async(
     page_jpg: bytes,
-    vlm_url: str = DEFAULT_VLM_URL,
+    llm_url: str = DEFAULT_LLM_URL,
     target_language: str = DEFAULT_LANGUAGE,
     num_images: int = 0,
-    vlm_model: str = DEFAULT_VLM_MODEL,
-    vlm_api_key: str = DEFAULT_VLM_API_KEY,
+    llm_model: str = DEFAULT_LLM_MODEL,
+    llm_api_key: str = DEFAULT_LLM_API_KEY,
 ) -> str:
     """Send a rendered PDF page image to any OpenAI-compatible vision endpoint and return Markdown."""
     translate_clause = (
@@ -511,7 +511,7 @@ async def _vlm_parse_page_async(
     )
 
     b64_img = base64.b64encode(page_jpg).decode("ascii")
-    endpoint = _chat_completions_url(vlm_url)
+    endpoint = _chat_completions_url(llm_url)
     payload: dict = {
         "messages": [
             {"role": "system", "content": system_prompt},
@@ -530,12 +530,12 @@ async def _vlm_parse_page_async(
         "frequency_penalty": 0.2,
         "max_tokens": 4096,
     }
-    if vlm_model and vlm_model.strip():
-        payload["model"] = vlm_model.strip()
+    if llm_model and llm_model.strip():
+        payload["model"] = llm_model.strip()
 
     headers: dict[str, str] = {}
-    if vlm_api_key and vlm_api_key.strip():
-        headers["Authorization"] = f"Bearer {vlm_api_key.strip()}"
+    if llm_api_key and llm_api_key.strip():
+        headers["Authorization"] = f"Bearer {llm_api_key.strip()}"
 
     try:
         return await _post_chat_completion_async(endpoint, payload, headers)
@@ -544,17 +544,17 @@ async def _vlm_parse_page_async(
     except Exception as exc:
         detail = str(exc) or type(exc).__name__
         raise RuntimeError(
-            f"Vision API request failed at {endpoint}: {detail}"
+            f"LLM API request failed at {endpoint}: {detail}"
         ) from exc
 
 
 async def explain_selection_async(
     selection: str,
     context: str = "",
-    vlm_url: str = DEFAULT_VLM_URL,
+    llm_url: str = DEFAULT_LLM_URL,
     target_language: str = DEFAULT_LANGUAGE,
-    vlm_model: str = DEFAULT_VLM_MODEL,
-    vlm_api_key: str = DEFAULT_VLM_API_KEY,
+    llm_model: str = DEFAULT_LLM_MODEL,
+    llm_api_key: str = DEFAULT_LLM_API_KEY,
 ) -> str:
     """Ask the configured OpenAI-compatible LLM/VLM to define a word or explain a selected passage."""
     sel = selection.strip()[:1200]
@@ -580,18 +580,18 @@ async def explain_selection_async(
     if ctx and ctx != sel:
         user_msg += f"\n\nSurrounding context:\n{ctx}"
 
-    endpoint = _chat_completions_url(vlm_url)
+    endpoint = _chat_completions_url(llm_url)
     payload: dict = {
         "messages": [{"role": "user", "content": user_msg}],
         "temperature": 0.2,
         "max_tokens": 512,
     }
-    if vlm_model and vlm_model.strip():
-        payload["model"] = vlm_model.strip()
+    if llm_model and llm_model.strip():
+        payload["model"] = llm_model.strip()
 
     headers: dict[str, str] = {}
-    if vlm_api_key and vlm_api_key.strip():
-        headers["Authorization"] = f"Bearer {vlm_api_key.strip()}"
+    if llm_api_key and llm_api_key.strip():
+        headers["Authorization"] = f"Bearer {llm_api_key.strip()}"
 
     try:
         raw_md = await _post_chat_completion_async(endpoint, payload, headers)
@@ -743,10 +743,10 @@ def _render_and_extract_page(book: Book, page_idx: int) -> tuple[bytes | None, l
 async def parse_pdf_page_async(
     book: Book,
     page_idx: int,
-    vlm_url: str = DEFAULT_VLM_URL,
+    llm_url: str = DEFAULT_LLM_URL,
     target_language: str = DEFAULT_LANGUAGE,
-    vlm_model: str = DEFAULT_VLM_MODEL,
-    vlm_api_key: str = DEFAULT_VLM_API_KEY,
+    llm_model: str = DEFAULT_LLM_MODEL,
+    llm_api_key: str = DEFAULT_LLM_API_KEY,
 ) -> Chapter:
     """Parse a single PDF page asynchronously via httpx.AsyncClient and update the SHA-256 cache."""
     if not (0 <= page_idx < len(book.chapters)):
@@ -761,13 +761,13 @@ async def parse_pdf_page_async(
         if page_jpg is None:
             md_text = ""
         else:
-            md_text = await _vlm_parse_page_async(
+            md_text = await _llm_parse_page_async(
                 page_jpg,
-                vlm_url=vlm_url,
+                llm_url=llm_url,
                 target_language=target_language,
                 num_images=len(img_items),
-                vlm_model=vlm_model,
-                vlm_api_key=vlm_api_key,
+                llm_model=llm_model,
+                llm_api_key=llm_api_key,
             )
         chapter = await asyncio.to_thread(
             _build_chapter_from_markdown,
