@@ -466,22 +466,6 @@ html, body {
   font-style: italic;
   display: flex;
   align-items: center;
-  gap: 0.65rem;
-}
-
-.minreader-spinner {
-  display: inline-block;
-  width: 15px;
-  height: 15px;
-  border: 2px solid var(--border-subtle);
-  border-top-color: var(--accent);
-  border-radius: 50%;
-  animation: minreader-spin 0.75s linear infinite;
-  flex-shrink: 0;
-}
-
-@keyframes minreader-spin {
-  to { transform: rotate(360deg); }
 }
 
 .reader-paragraph {

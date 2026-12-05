@@ -809,13 +809,7 @@ async def reader_page() -> None:
             if not preserve_scroll_dom:
                 client.run_javascript(f"window.minReader.scrollToChapter({chapter_idx}, true);")
         elif not ch.is_parsed and state.book.source_format == "pdf":
-            canvas_html.set_content(
-                f'<h1 class="reader-chapter-title">{html.escape(ch.title)}</h1>'
-                f'<p class="reader-placeholder">'
-                f'<span class="minreader-spinner"></span>'
-                f'<span>Parsing {html.escape(ch.title)} via vision API...</span>'
-                f"</p>"
-            )
+            canvas_html.set_content(_render_chapter_html(ch, chapter_idx))
 
         if not ch.is_parsed and state.book.source_format == "pdf":
             progress_label.set_text(f"Parsing {ch.title}...")
@@ -1019,6 +1013,7 @@ async def reader_page() -> None:
             media_store.clear()
             media_store.update(book.media)
             state.book = book
+            state.chapter_idx = 0
             state.hardcover_book = load_hardcover_link(book.book_id)
             book_title_label.set_text(book.title)
             upload_panel.set_visibility(False)
@@ -1032,17 +1027,10 @@ async def reader_page() -> None:
                 elif state.hardcover_auto_sync:
                     asyncio.create_task(_auto_link_hc_bg(book.book_id, book.title))
 
-            if book.source_format == "pdf" and not book.chapters[0].is_parsed:
-                client.run_javascript("window.scrollTo({ top: 0, behavior: 'auto' });")
-                canvas_html.set_content(_render_book_continuous_html(book) if state.continuous_scroll else "")
-                await _parse_batch(book, 0)
-                if my_gen != book_generation:
-                    return
-                await render_book_view(0)
-                _update_header_status()
-            else:
-                await render_book_view(0)
-                _update_header_status("cached" if from_cache else "")
+            await render_book_view(0)
+            if my_gen != book_generation:
+                return
+            _update_header_status("cached" if from_cache else "")
         except asyncio.CancelledError:
             return
         except Exception as exc:
