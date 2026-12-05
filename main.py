@@ -625,6 +625,17 @@ async def reader_page() -> None:
         client.run_javascript("window.minReader.stop();")
         _cancel_parse_tasks()
 
+    async def _preempt_background_pages(exclude: int | None = None) -> None:
+        """Cancel in-flight background page parses (no active waiters) and re-queue them so urgent work runs immediately."""
+        cancelled: list[asyncio.Task] = []
+        for p_idx, task in list(active_workers.items()):
+            if p_idx != exclude and p_idx not in page_waiters and not task.done():
+                task.cancel()
+                pending_pages.add(p_idx)
+                cancelled.append(task)
+        if cancelled:
+            await asyncio.gather(*cancelled, return_exceptions=True)
+
     def _pump_queue(book: Book) -> None:
         """Fill free VLM_PARALLEL slots with whichever queued pages are closest to state.chapter_idx."""
         if state.book is not book or book.source_format != "pdf":
@@ -717,33 +728,25 @@ async def reader_page() -> None:
                 except Exception:
                     pass
 
-    async def _parse_batch(book: Book, start_idx: int) -> None:
-        """Enqueue a VLM_PARALLEL batch and await its completion."""
-        targets = _schedule_batch(book, start_idx)
-        if not targets:
+    async def _parse_page(book: Book, page_idx: int) -> None:
+        """Enqueue a VLM_PARALLEL batch starting at page_idx and await only page_idx itself."""
+        _schedule_batch(book, page_idx)
+        if not (0 <= page_idx < len(book.chapters)) or book.chapters[page_idx].is_parsed:
             return
 
-        my_gen = book_generation
         loop = asyncio.get_running_loop()
-        futures: list[asyncio.Future] = []
-        for p_idx in targets:
-            if book.chapters[p_idx].is_parsed:
-                continue
-            fut: asyncio.Future = loop.create_future()
-            page_waiters.setdefault(p_idx, []).append(fut)
-            futures.append(fut)
-        if not futures:
-            return
-
+        fut: asyncio.Future = loop.create_future()
+        page_waiters.setdefault(page_idx, []).append(fut)
         try:
-            for completed in asyncio.as_completed(futures):
-                await completed
-                if my_gen != book_generation:
-                    return
+            await fut
         finally:
-            for f in futures:
-                if not f.done():
-                    f.cancel()
+            waiters = page_waiters.get(page_idx)
+            if waiters and fut in waiters:
+                waiters.remove(fut)
+                if not waiters:
+                    page_waiters.pop(page_idx, None)
+            if not fut.done():
+                fut.cancel()
 
     async def render_book_view(target_idx: int = 0) -> None:
         """Render the full continuous-scroll document (or single page when in Page mode)."""
@@ -768,7 +771,7 @@ async def reader_page() -> None:
         canvas_html.set_content(_render_book_continuous_html(state.book))
         update_progress_label()
         update_page_nav()
-        refresh_chapter_list()
+        _set_active_chapter_button(target_idx)
         client.run_javascript("window.minReader.initScrollObserver();")
         if target_idx > 0:
             client.run_javascript(f"window.minReader.scrollToChapter({target_idx}, true);")
@@ -802,6 +805,7 @@ async def reader_page() -> None:
 
         book_title_label.set_text(state.book.title)
         _set_active_chapter_button(chapter_idx)
+        update_page_nav()
         if pending_pages or in_progress_pages:
             _update_header_status()
 
@@ -814,9 +818,16 @@ async def reader_page() -> None:
         if not ch.is_parsed and state.book.source_format == "pdf":
             progress_label.set_text(f"Parsing {ch.title}...")
             try:
-                await _parse_batch(state.book, chapter_idx)
+                await _preempt_background_pages(exclude=chapter_idx)
+                if gen != state.synth_generation:
+                    return
+                await _parse_page(state.book, chapter_idx)
+            except asyncio.CancelledError:
+                return
             except Exception as exc:
-                logger.exception("PDF batch parse failed")
+                if gen != state.synth_generation:
+                    return
+                logger.exception("PDF page parse failed")
                 ui.notify(f"Failed to parse {ch.title}: {exc}", type="negative")
                 if not state.continuous_scroll:
                     canvas_html.set_content(
@@ -1043,6 +1054,7 @@ async def reader_page() -> None:
         state.target_language = e.value
         _save_settings(state)
         if state.book.source_format == "pdf":
+            _cancel_all_work()
             cached = await asyncio.to_thread(
                 load_cached_book, state.book.book_id, state.target_language
             )
@@ -1053,6 +1065,7 @@ async def reader_page() -> None:
             else:
                 for ch in state.book.chapters:
                     ch.is_parsed = False
+            refresh_chapter_list()
             await render_book_view(state.chapter_idx)
 
     async def on_voice_change(e) -> None:
@@ -1247,17 +1260,6 @@ async def reader_page() -> None:
         nonlocal lookup_generation
         lookup_generation += 1
         lookup_card.set_visibility(False)
-
-    async def _preempt_background_pages() -> None:
-        """Cancel in-flight background page parses (no active waiters) and re-queue them so lookups run immediately."""
-        cancelled: list[asyncio.Task] = []
-        for p_idx, task in list(active_workers.items()):
-            if p_idx not in page_waiters and not task.done():
-                task.cancel()
-                pending_pages.add(p_idx)
-                cancelled.append(task)
-        if cancelled:
-            await asyncio.gather(*cancelled, return_exceptions=True)
 
     async def on_lookup_request(e) -> None:
         nonlocal lookup_generation, lookup_inflight
@@ -2045,6 +2047,7 @@ async def reader_page() -> None:
         progress_label = ui.label("").classes("subtle-meta px-1")
 
     # Initial render
+    refresh_chapter_list()
     await render_book_view(0)
     _update_hc_visibility()
     client.run_javascript(f"window.minReader.applyTheme({json.dumps(state.theme)});")
