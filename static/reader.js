@@ -1,35 +1,38 @@
 (function() {
-  if (window.__kokoroReaderInit) return;
-  window.__kokoroReaderInit = true;
+  if (window.__minReaderInit) return;
+  window.__minReaderInit = true;
 
   const state = {
     timings: [],
     activeChapterIdx: null,
     activeWordId: null,
+    activeWordEl: null,
     playingChapterIdx: 0,
     rafId: null,
     lastScrollTime: 0,
     scrollCheckTimer: null,
+    focusPeekTimer: null,
     lastReportedChapter: null,
     requestedChapters: new Set(),
     suppressObserverUntil: 0,
   };
 
   function getAudio() {
-    return document.getElementById('kokoro-audio');
+    return document.getElementById('reader-audio');
   }
 
   function setHighlight(chapterIdx, wordId, shouldScroll) {
     if (chapterIdx === state.activeChapterIdx && wordId === state.activeWordId) return;
-    if (state.activeChapterIdx !== null && state.activeWordId !== null) {
-      const prev = document.getElementById('w' + state.activeChapterIdx + '-' + state.activeWordId);
-      if (prev) prev.classList.remove('active-word');
+    if (state.activeWordEl) {
+      state.activeWordEl.classList.remove('active-word');
+      state.activeWordEl = null;
     }
     state.activeChapterIdx = chapterIdx;
     state.activeWordId = wordId;
     if (chapterIdx !== null && wordId !== null) {
       const el = document.getElementById('w' + chapterIdx + '-' + wordId);
       if (el) {
+        state.activeWordEl = el;
         el.classList.add('active-word');
         if (shouldScroll) {
           const rect = el.getBoundingClientRect();
@@ -48,17 +51,24 @@
 
   function findWordAtTime(t) {
     const timings = state.timings;
-    if (!timings || !timings.length) return null;
-    for (let i = 0; i < timings.length; i++) {
-      const item = timings[i];
-      if (t >= item.start_sec && t < item.end_sec) {
+    const n = timings ? timings.length : 0;
+    if (!n) return null;
+    if (t <= timings[0].start_sec) return timings[0].word_id;
+    if (t >= timings[n - 1].start_sec) return timings[n - 1].word_id;
+    let lo = 0;
+    let hi = n - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      const item = timings[mid];
+      if (t < item.start_sec) {
+        hi = mid - 1;
+      } else if (t >= item.end_sec) {
+        lo = mid + 1;
+      } else {
         return item.word_id;
       }
     }
-    if (t >= timings[timings.length - 1].start_sec) {
-      return timings[timings.length - 1].word_id;
-    }
-    return timings[0].word_id;
+    return timings[Math.max(0, Math.min(n - 1, lo))].word_id;
   }
 
   function startSyncLoop() {
@@ -87,7 +97,7 @@
     }
   }
 
-  window.kokoroReader = {
+  window.minReader = {
     loadAndPlay(url, timings, startSec, chapterIdx, wordId, autoPlay, playbackRate) {
       const audio = getAudio();
       if (!audio) return;
@@ -226,36 +236,27 @@
       // Scan only the small local window around `lo` within ±margin of the viewport for unparsed pages.
       let bestUnparsedIdx = null;
       let bestUnparsedDist = Infinity;
+      const consider = (sec, rect) => {
+        if (sec.dataset.parsed !== '0') return;
+        const idx = parseInt(sec.dataset.chapter, 10);
+        if (!Number.isNaN(idx) && !state.requestedChapters.has(idx)) {
+          const dist = Math.abs((rect.top + rect.bottom) / 2 - center);
+          if (dist < bestUnparsedDist) {
+            bestUnparsedDist = dist;
+            bestUnparsedIdx = idx;
+          }
+        }
+      };
 
       for (let i = lo; i >= 0; i--) {
-        const sec = sections[i];
-        const rect = sec.getBoundingClientRect();
+        const rect = sections[i].getBoundingClientRect();
         if (rect.bottom < -margin) break;
-        if (sec.dataset.parsed === '0' && rect.top <= vh + margin) {
-          const idx = parseInt(sec.dataset.chapter, 10);
-          if (!Number.isNaN(idx) && !state.requestedChapters.has(idx)) {
-            const dist = Math.abs((rect.top + rect.bottom) / 2 - center);
-            if (dist < bestUnparsedDist) {
-              bestUnparsedDist = dist;
-              bestUnparsedIdx = idx;
-            }
-          }
-        }
+        if (rect.top <= vh + margin) consider(sections[i], rect);
       }
       for (let i = lo + 1; i < n; i++) {
-        const sec = sections[i];
-        const rect = sec.getBoundingClientRect();
+        const rect = sections[i].getBoundingClientRect();
         if (rect.top > vh + margin) break;
-        if (sec.dataset.parsed === '0' && rect.bottom >= -margin) {
-          const idx = parseInt(sec.dataset.chapter, 10);
-          if (!Number.isNaN(idx) && !state.requestedChapters.has(idx)) {
-            const dist = Math.abs((rect.top + rect.bottom) / 2 - center);
-            if (dist < bestUnparsedDist) {
-              bestUnparsedDist = dist;
-              bestUnparsedIdx = idx;
-            }
-          }
-        }
+        if (rect.bottom >= -margin) consider(sections[i], rect);
       }
 
       if (!Number.isNaN(activeIdx) && activeIdx !== state.lastReportedChapter && typeof emitEvent === 'function') {
@@ -362,13 +363,13 @@
     const now = performance.now();
     if (now - lastScrollCheck >= 150) {
       lastScrollCheck = now;
-      window.kokoroReader.checkVisibleUnparsed();
+      window.minReader.checkVisibleUnparsed();
     }
     if (state.scrollCheckTimer) clearTimeout(state.scrollCheckTimer);
     state.scrollCheckTimer = setTimeout(function() {
       state.scrollCheckTimer = null;
       lastScrollCheck = performance.now();
-      window.kokoroReader.checkVisibleUnparsed();
+      window.minReader.checkVisibleUnparsed();
     }, 150);
   }, { passive: true });
 
@@ -557,16 +558,10 @@
   window.addEventListener('mousemove', function() {
     if (document.documentElement.getAttribute('data-focus') !== '1') return;
     const now = performance.now();
-    if (now - lastFocusPeek < 250 && document.documentElement.classList.contains('focus-peek')) {
-      if (state.focusPeekTimer) clearTimeout(state.focusPeekTimer);
-      state.focusPeekTimer = setTimeout(function() {
-        document.documentElement.classList.remove('focus-peek');
-        state.focusPeekTimer = null;
-      }, 2200);
-      return;
+    if (now - lastFocusPeek >= 250 || !document.documentElement.classList.contains('focus-peek')) {
+      lastFocusPeek = now;
+      document.documentElement.classList.add('focus-peek');
     }
-    lastFocusPeek = now;
-    document.documentElement.classList.add('focus-peek');
     if (state.focusPeekTimer) clearTimeout(state.focusPeekTimer);
     state.focusPeekTimer = setTimeout(function() {
       document.documentElement.classList.remove('focus-peek');
@@ -593,13 +588,13 @@
       if (typeof emitEvent === 'function') emitEvent('close-lookup', {});
       if (document.documentElement.getAttribute('data-focus') === '1') {
         e.preventDefault();
-        window.kokoroReader.setFocusMode(false);
+        window.minReader.setFocusMode(false);
       }
       return;
     }
     if (!e.ctrlKey && !e.metaKey && !e.altKey && (e.key === 'f' || e.key === 'F')) {
       e.preventDefault();
-      window.kokoroReader.toggleFocusMode();
+      window.minReader.toggleFocusMode();
       return;
     }
     if (!e.ctrlKey && !e.metaKey && !e.altKey && e.key === '/') {

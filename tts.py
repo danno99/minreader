@@ -53,6 +53,7 @@ _PUNCT_PAUSE_WEIGHTS = {
     "…": 3.5,
 }
 _STRIP_PUNCT_RE = re.compile(r"^[^\w]+|[^\w]+$")
+_VOWEL_GROUP_RE = re.compile(r"[aeiouy]+")
 _SPACED_DASH_RE = re.compile(r"\s+--?\s+")
 _EMPTY_PARENS_RE = re.compile(r"(?<=\w)\(\)")
 _DOTTED_IDENT_RE = re.compile(r"(?<=[A-Za-z_])\.(?=[A-Za-z_])")
@@ -66,11 +67,6 @@ def _prepare_spoken_text(text: str) -> str:
     return out
 
 
-def language_to_iso(target_language: str) -> str:
-    """Return a normalized language slug (kept for interface consistency)."""
-    return (target_language or "en").strip().lower()[:2] or "en"
-
-
 @dataclass(slots=True)
 class SynthesizedSentence:
     """Cached synthesis result for a single sentence."""
@@ -80,7 +76,6 @@ class SynthesizedSentence:
     chapter_id: int
     sentence_id: int
     voice: str
-    speed: float
     wav_bytes: bytes
     duration_sec: float
     timings: list[WordTiming]
@@ -91,7 +86,6 @@ def make_cache_key(
     chapter_id: int,
     sentence_id: int,
     voice: str,
-    speed: float = 1.0,
     text: str = "",
 ) -> str:
     # Speed is applied natively via browser audio.playbackRate (0ms, no re-synthesis needed).
@@ -172,6 +166,8 @@ class TTSEngine:
     def _get_voice_state(self, model: TTSModel, voice: str) -> Any:
         name = voice or DEFAULT_VOICE
         if name not in self._voice_states:
+            if name not in BUILTIN_VOICES and name not in self._custom_voice_paths:
+                self._scan_custom_voices()
             if name in self._custom_voice_paths:
                 prompt_arg = str(self._custom_voice_paths[name])
             elif name in BUILTIN_VOICES:
@@ -200,7 +196,7 @@ class TTSEngine:
         """Estimate relative spoken duration weight for a word using syllables + punctuation pauses."""
         clean = _STRIP_PUNCT_RE.sub("", word_text).lower()
         if clean:
-            vowels = len(re.findall(r"[aeiouy]+", clean))
+            vowels = len(_VOWEL_GROUP_RE.findall(clean))
             base = max(1.0, 0.55 * len(clean) + 1.35 * max(1, vowels))
         else:
             base = 1.0
@@ -245,12 +241,10 @@ class TTSEngine:
         chapter_id: int,
         sentence: Sentence,
         voice: str = DEFAULT_VOICE,
-        speed: float = 1.0,
-        lang: str = "en",
     ) -> SynthesizedSentence:
         """Synthesize a single sentence at 1.0x (speed is applied via browser playbackRate)."""
         spoken_text = _prepare_spoken_text(sentence.text)
-        key = make_cache_key(book_id, chapter_id, sentence.sentence_id, voice, 1.0, spoken_text)
+        key = make_cache_key(book_id, chapter_id, sentence.sentence_id, voice, spoken_text)
         cached = self.get_cached(key)
         if cached is not None:
             return cached
@@ -285,7 +279,6 @@ class TTSEngine:
                 chapter_id=chapter_id,
                 sentence_id=sentence.sentence_id,
                 voice=voice,
-                speed=1.0,
                 wav_bytes=wav_bytes,
                 duration_sec=duration_sec,
                 timings=timings,
@@ -299,12 +292,10 @@ class TTSEngine:
         chapter_id: int,
         sentence: Sentence,
         voice: str = DEFAULT_VOICE,
-        speed: float = 1.0,
-        lang: str = "en",
     ) -> SynthesizedSentence:
         """Async wrapper around synthesize_sentence."""
         spoken_text = _prepare_spoken_text(sentence.text)
-        key = make_cache_key(book_id, chapter_id, sentence.sentence_id, voice, 1.0, spoken_text)
+        key = make_cache_key(book_id, chapter_id, sentence.sentence_id, voice, spoken_text)
         cached = self.get_cached(key)
         if cached is not None:
             return cached
@@ -316,8 +307,6 @@ class TTSEngine:
             chapter_id,
             sentence,
             voice,
-            1.0,
-            lang,
         )
 
     def prefetch_sentence(
@@ -326,12 +315,10 @@ class TTSEngine:
         chapter_id: int,
         sentence: Sentence,
         voice: str = DEFAULT_VOICE,
-        speed: float = 1.0,
-        lang: str = "en",
     ) -> None:
         """Schedule background synthesis for the next sentence if not already cached."""
         spoken_text = _prepare_spoken_text(sentence.text)
-        key = make_cache_key(book_id, chapter_id, sentence.sentence_id, voice, 1.0, spoken_text)
+        key = make_cache_key(book_id, chapter_id, sentence.sentence_id, voice, spoken_text)
         if self.get_cached(key) is not None:
             return
         with self._cache_lock:
@@ -341,9 +328,7 @@ class TTSEngine:
 
         def _worker() -> None:
             try:
-                self.synthesize_sentence(
-                    book_id, chapter_id, sentence, voice=voice, speed=1.0, lang=lang
-                )
+                self.synthesize_sentence(book_id, chapter_id, sentence, voice=voice)
             except Exception as exc:
                 logger.warning("Prefetch failed for sentence %s: %s", sentence.sentence_id, exc)
             finally:

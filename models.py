@@ -1,4 +1,4 @@
-"""Core data models for the Kokoro-ONNX PDF/EPUB Read-Along Web App."""
+"""Core data models for minReader (PDF & EPUB Read-Along Web App)."""
 
 from __future__ import annotations
 
@@ -150,10 +150,6 @@ class Chapter:
     is_parsed: bool = True
     group_title: str = ""
     rendered_html: str = ""
-
-    @property
-    def words(self) -> list[Word]:
-        return [word for sentence in self.sentences for word in sentence.words]
 
     @property
     def word_count(self) -> int:

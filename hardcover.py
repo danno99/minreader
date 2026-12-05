@@ -43,7 +43,7 @@ def _clean_token(token: str) -> str:
     return tok
 
 
-@dataclass
+@dataclass(slots=True)
 class HardcoverBook:
     """Linked or matched Hardcover.app book metadata."""
 

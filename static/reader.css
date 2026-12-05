@@ -512,16 +512,6 @@ html, body {
   box-shadow: 0 2px 12px rgba(0, 0, 0, 0.10);
 }
 
-.reader-caption {
-  font-size: 0.86em;
-  line-height: 1.5;
-  color: var(--text-secondary);
-  text-align: center;
-  margin: 0.35em auto 1.6em auto;
-  max-width: 58ch;
-  text-indent: 0 !important;
-}
-
 .reader-canvas p {
   margin-bottom: 1.25em;
   text-wrap: pretty;
@@ -567,8 +557,7 @@ html, body {
   border-radius: 5px;
 }
 
-.reader-canvas pre,
-.reader-code {
+.reader-canvas pre {
   background-color: var(--bg-surface);
   border: 1px solid var(--border-subtle);
   border-radius: 10px;
@@ -589,8 +578,7 @@ html, body {
   font-size: inherit;
 }
 
-.reader-canvas blockquote,
-.reader-callout {
+.reader-canvas blockquote {
   background-color: var(--bg-pill);
   border-left: 3px solid var(--accent);
   border-radius: 0 10px 10px 0;
@@ -888,7 +876,7 @@ html, body {
 
 .queue-strip:hover {
   border-color: var(--highlight-ring);
-  box-shadow: 0 2px 14px rgba(245, 158, 11, 0.18);
+  box-shadow: 0 2px 14px var(--highlight-bg);
 }
 
 .queue-progress-track {
@@ -902,7 +890,7 @@ html, body {
 
 .queue-progress-fill {
   height: 100%;
-  background: linear-gradient(90deg, var(--accent), #fbbf24);
+  background-color: var(--accent);
   transition: width 350ms ease;
 }
 
@@ -931,7 +919,7 @@ html, body {
   color: var(--accent);
   background-color: var(--highlight-bg);
   border-color: var(--highlight-ring);
-  box-shadow: 0 0 8px rgba(245, 158, 11, 0.22);
+  box-shadow: 0 0 8px var(--highlight-bg);
 }
 
 .queue-chip.is-active::before {
@@ -1047,7 +1035,6 @@ html, body {
 }
 
 .reader-canvas.two-column pre,
-.reader-canvas.two-column .codehilite,
 .reader-canvas.two-column figure,
 .reader-canvas.two-column blockquote,
 .reader-canvas.two-column table {

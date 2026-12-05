@@ -62,8 +62,11 @@ def _get_page_lock(book_id: str, page_idx: int) -> asyncio.Lock:
     return lock
 
 
+_LANG_SLUG_RE = re.compile(r"[^a-z0-9]+")
+
+
 def _lang_slug(target_language: str) -> str:
-    slug = re.sub(r"[^a-z0-9]+", "_", (target_language or DEFAULT_LANGUAGE).strip().lower()).strip("_")
+    slug = _LANG_SLUG_RE.sub("_", (target_language or DEFAULT_LANGUAGE).strip().lower()).strip("_")
     return slug or "original"
 
 
@@ -160,9 +163,12 @@ _ABBREVIATIONS = frozenset({
 })
 
 _SENTENCE_END_RE = re.compile(r'([.!?]["\')\]]*)\s+(?=[A-Z0-9"\'(\[“‘])')
+_SUB_SENTENCE_SPLIT_RE = re.compile(r"(?<=[;:—])\s+")
 _WHITESPACE_RE = re.compile(r"\s+")
 _FIGURE_MARKER_RE = re.compile(r"\[\[\s*FIGURE\s*\]\]", re.IGNORECASE)
 _WORD_TOKEN_RE = re.compile(r"\S+")
+_OUTER_FENCE_RE = re.compile(r"^```(?:markdown|md)?\s*\n(.*?)\n```\s*$", re.DOTALL | re.IGNORECASE)
+_DOT_LEADER_RE = re.compile(r"(?:\.\s*){4,}")
 _BLOCK_TAGS = frozenset({"h1", "h2", "h3", "h4", "h5", "h6", "p", "li", "blockquote", "td", "th"})
 
 
@@ -198,7 +204,7 @@ def _split_into_sentences(paragraph: str, max_words: int = 55) -> list[str]:
             sentences.append(part)
             continue
 
-        sub_parts = re.split(r"(?<=[;:—])\s+", part)
+        sub_parts = _SUB_SENTENCE_SPLIT_RE.split(part)
         for sub in sub_parts:
             sub_words = sub.split()
             if len(sub_words) <= max_words:
@@ -282,11 +288,7 @@ def _build_chapter_from_markdown(
 ) -> Chapter:
     """Convert VLM Markdown to HTML via markdown2, inject figures, and wrap words for 60fps TTS highlighting."""
     cleaned_md = (md_text or "").strip()
-    outer_fence = re.match(
-        r"^```(?:markdown|md)?\s*\n(.*?)\n```\s*$",
-        cleaned_md,
-        re.DOTALL | re.IGNORECASE,
-    )
+    outer_fence = _OUTER_FENCE_RE.match(cleaned_md)
     if outer_fence:
         cleaned_md = outer_fence.group(1).strip()
 
@@ -308,7 +310,7 @@ def _build_chapter_from_markdown(
         elif not in_fence and ln.lstrip().startswith(">>>"):
             fixed_lines.append("\\" + ln.lstrip())
         elif not in_fence:
-            fixed_lines.append(re.sub(r"(?:\.\s*){4,}", " — ", ln))
+            fixed_lines.append(_DOT_LEADER_RE.sub(" — ", ln))
         else:
             fixed_lines.append(ln)
     cleaned_md = "\n".join(fixed_lines)

@@ -40,7 +40,7 @@ from parser import (
     parse_book_bytes,
     parse_pdf_page_async,
 )
-from tts import DEFAULT_HF_TOKEN, DEFAULT_VOICE, SynthesizedSentence, TTSEngine, language_to_iso
+from tts import DEFAULT_HF_TOKEN, DEFAULT_VOICE, SynthesizedSentence, TTSEngine
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -230,20 +230,11 @@ def _render_chapter_html(chapter: Chapter, chapter_idx: int) -> str:
                     f"</figure>"
                 )
             elif blk.paragraph_index is not None:
-                if blk.kind == "code":
-                    inner = _spans_for_paragraph(blk.paragraph_index, join_sentences="\n")
-                    if inner:
-                        parts.append(f'<pre class="reader-code"><code>{inner}</code></pre>')
-                    continue
                 inner = _spans_for_paragraph(blk.paragraph_index)
                 if not inner:
                     continue
                 if blk.kind == "heading":
                     parts.append(f'<h2 class="reader-subheading">{inner}</h2>')
-                elif blk.kind == "caption":
-                    parts.append(f'<p class="reader-caption">{inner}</p>')
-                elif blk.kind == "callout":
-                    parts.append(f'<blockquote class="reader-callout">{inner}</blockquote>')
                 else:
                     parts.append(f'<p class="reader-paragraph">{inner}</p>')
     else:
@@ -266,7 +257,7 @@ def _render_book_continuous_html(book: Book) -> str:
     return "\n".join(sections)
 
 
-@dataclass
+@dataclass(slots=True)
 class ReaderState:
     """Per-client reading and playback state."""
 
@@ -316,7 +307,7 @@ class ReaderState:
 async def reader_page() -> None:
     ui.add_head_html('<link rel="stylesheet" href="/static/reader.css">')
     ui.add_body_html(
-        '<audio id="kokoro-audio" preload="auto" style="display:none;"></audio>'
+        '<audio id="reader-audio" preload="auto" style="display:none;"></audio>'
         '<script src="/static/reader.js"></script>'
     )
 
@@ -376,7 +367,6 @@ async def reader_page() -> None:
         ):
             _schedule_batch(state.book, state.chapter_idx + 1)
 
-        tts_lang = language_to_iso(state.target_language)
         remaining = lookahead
         # Prefetch up to `lookahead` sentences in the current chapter, then spill into subsequent parsed chapters.
         for s_idx in range(state.sentence_idx + 1, len(ch.sentences)):
@@ -387,8 +377,6 @@ async def reader_page() -> None:
                 ch.chapter_id,
                 ch.sentences[s_idx],
                 voice=state.voice,
-                speed=state.speed,
-                lang=tts_lang,
             )
             remaining -= 1
 
@@ -404,8 +392,6 @@ async def reader_page() -> None:
                         next_ch.chapter_id,
                         sent,
                         voice=state.voice,
-                        speed=state.speed,
-                        lang=tts_lang,
                     )
                     remaining -= 1
 
@@ -428,7 +414,7 @@ async def reader_page() -> None:
         update_progress_label()
 
         # Highlight target word immediately for instant visual feedback.
-        client.run_javascript(f"window.kokoroReader.highlightOnly({state.chapter_idx}, {state.word_id});")
+        client.run_javascript(f"window.minReader.highlightOnly({state.chapter_idx}, {state.word_id});")
 
         try:
             synth = await tts_engine.synthesize_sentence_async(
@@ -436,8 +422,6 @@ async def reader_page() -> None:
                 ch.chapter_id,
                 sent,
                 voice=state.voice,
-                speed=state.speed,
-                lang=language_to_iso(state.target_language),
             )
         except Exception as exc:
             logger.exception("TTS synthesis failed")
@@ -463,7 +447,7 @@ async def reader_page() -> None:
         audio_url = f"/api/audio/{synth.cache_key}"
         timings_json = json.dumps([t.to_dict() for t in synth.timings])
         client.run_javascript(
-            f"window.kokoroReader.loadAndPlay("
+            f"window.minReader.loadAndPlay("
             f"{json.dumps(audio_url)}, {timings_json}, {start_sec:.4f}, "
             f"{state.chapter_idx}, {state.word_id}, {'true' if auto_play else 'false'}, {state.speed:.2f});"
         )
@@ -493,7 +477,7 @@ async def reader_page() -> None:
         should_play = state.is_playing if auto_play is None else auto_play
         state.word_id = word.word_id
 
-        # Fast path: word is in the currently loaded sentence with matching voice/speed.
+        # Fast path: word is in the currently loaded sentence with matching voice.
         loaded = state.loaded_synth
         if (
             loaded is not None
@@ -512,7 +496,7 @@ async def reader_page() -> None:
             update_play_button()
             update_progress_label()
             client.run_javascript(
-                f"window.kokoroReader.seekWithinCurrent("
+                f"window.minReader.seekWithinCurrent("
                 f"{start_sec:.4f}, {state.chapter_idx}, {word.word_id}, {'true' if should_play else 'false'});"
             )
             return
@@ -528,7 +512,7 @@ async def reader_page() -> None:
         if state.is_playing:
             state.is_playing = False
             update_play_button()
-            client.run_javascript("window.kokoroReader.pause();")
+            client.run_javascript("window.minReader.pause();")
             if state.hardcover_token.strip() and state.hardcover_book and state.hardcover_auto_sync:
                 asyncio.create_task(_auto_sync_hc())
             return
@@ -558,7 +542,7 @@ async def reader_page() -> None:
         ):
             state.is_playing = True
             update_play_button()
-            client.run_javascript("window.kokoroReader.play();")
+            client.run_javascript("window.minReader.play();")
             prefetch_next()
         else:
             await load_and_play_sentence(
@@ -638,7 +622,7 @@ async def reader_page() -> None:
         state.loaded_synth = None
         state.synth_generation += 1
         update_play_button()
-        client.run_javascript("window.kokoroReader.stop();")
+        client.run_javascript("window.minReader.stop();")
         _cancel_parse_tasks()
 
     def _pump_queue(book: Book) -> None:
@@ -708,7 +692,7 @@ async def reader_page() -> None:
                     inner = _render_chapter_html(book.chapters[page_idx], page_idx)
                     try:
                         client.run_javascript(
-                            f"window.kokoroReader.updateSectionHtml({page_idx}, {json.dumps(inner)});"
+                            f"window.minReader.updateSectionHtml({page_idx}, {json.dumps(inner)});"
                         )
                     except Exception:
                         pass
@@ -778,16 +762,16 @@ async def reader_page() -> None:
         state.loaded_synth = None
         state.synth_generation += 1
         update_play_button()
-        client.run_javascript("window.kokoroReader.stop();")
+        client.run_javascript("window.minReader.stop();")
 
         book_title_label.set_text(state.book.title)
         canvas_html.set_content(_render_book_continuous_html(state.book))
         update_progress_label()
         update_page_nav()
         refresh_chapter_list()
-        client.run_javascript("window.kokoroReader.initScrollObserver();")
+        client.run_javascript("window.minReader.initScrollObserver();")
         if target_idx > 0:
-            client.run_javascript(f"window.kokoroReader.scrollToChapter({target_idx}, true);")
+            client.run_javascript(f"window.minReader.scrollToChapter({target_idx}, true);")
         else:
             client.run_javascript("window.scrollTo({ top: 0, behavior: 'auto' });")
 
@@ -814,7 +798,7 @@ async def reader_page() -> None:
         if not (seamless and ch.is_parsed):
             state.is_playing = False
             update_play_button()
-            client.run_javascript("window.kokoroReader.stop();")
+            client.run_javascript("window.minReader.stop();")
 
         book_title_label.set_text(state.book.title)
         _set_active_chapter_button(chapter_idx)
@@ -823,7 +807,7 @@ async def reader_page() -> None:
 
         if state.continuous_scroll:
             if not preserve_scroll_dom:
-                client.run_javascript(f"window.kokoroReader.scrollToChapter({chapter_idx}, true);")
+                client.run_javascript(f"window.minReader.scrollToChapter({chapter_idx}, true);")
         elif not ch.is_parsed and state.book.source_format == "pdf":
             canvas_html.set_content(
                 f'<h1 class="reader-chapter-title">{html.escape(ch.title)}</h1>'
@@ -853,7 +837,7 @@ async def reader_page() -> None:
         if not state.continuous_scroll:
             canvas_html.set_content(_render_chapter_html(ch, chapter_idx))
         elif not preserve_scroll_dom:
-            client.run_javascript(f"window.kokoroReader.scrollToChapter({chapter_idx}, true);")
+            client.run_javascript(f"window.minReader.scrollToChapter({chapter_idx}, true);")
 
         update_progress_label()
         update_page_nav()
@@ -1093,7 +1077,7 @@ async def reader_page() -> None:
     async def on_speed_change(e) -> None:
         state.speed = float(e.value)
         _save_settings(state)
-        client.run_javascript(f"window.kokoroReader.setPlaybackRate({state.speed:.2f});")
+        client.run_javascript(f"window.minReader.setPlaybackRate({state.speed:.2f});")
 
     def set_theme(theme: str) -> None:
         state.theme = theme
@@ -1107,7 +1091,7 @@ async def reader_page() -> None:
                 dot_btn.classes(add="active-theme")
             else:
                 dot_btn.classes(remove="active-theme")
-        client.run_javascript(f"window.kokoroReader.applyTheme({json.dumps(theme)});")
+        client.run_javascript(f"window.minReader.applyTheme({json.dumps(theme)});")
 
     def _font_css(font_name: str) -> str:
         if font_name in FONT_PRESETS:
@@ -1117,7 +1101,7 @@ async def reader_page() -> None:
 
     def _apply_typography() -> None:
         client.run_javascript(
-            f"window.kokoroReader.applyTypography("
+            f"window.minReader.applyTypography("
             f"{json.dumps(_font_css(state.font_name))}, "
             f"{state.font_size}, "
             f"{json.dumps(state.max_width)}, "
@@ -1136,7 +1120,7 @@ async def reader_page() -> None:
 
     async def load_local_fonts(silent_only: bool = False) -> None:
         flag = "true" if silent_only else "false"
-        res = await client.run_javascript(f"window.kokoroReader.loadLocalFonts({flag});", timeout=15.0)
+        res = await client.run_javascript(f"window.minReader.loadLocalFonts({flag});", timeout=15.0)
         if not isinstance(res, dict) or not res.get("supported"):
             if not silent_only:
                 ui.notify("Local font discovery requires a Chromium browser (Chrome, Edge, Brave).", type="info")
@@ -1267,7 +1251,7 @@ async def reader_page() -> None:
 
     def on_open_search(_e) -> None:
         drawer.show()
-        client.run_javascript("window.kokoroReader.focusSearchInput();")
+        client.run_javascript("window.minReader.focusSearchInput();")
 
     lookup_generation = 0
 
@@ -1640,7 +1624,7 @@ async def reader_page() -> None:
             _set_active_chapter_button(ch_idx)
             if pending_pages:
                 _update_header_status()
-            client.run_javascript("window.kokoroReader.scrollSidebarToActive();")
+            client.run_javascript("window.minReader.scrollSidebarToActive();")
 
     async def on_reader_key(e) -> None:
         action = e.args.get("action")
@@ -1661,7 +1645,7 @@ async def reader_page() -> None:
 
         if action in ("next-word", "prev-word"):
             # Sync with whatever word is currently highlighted in the browser.
-            pos = await client.run_javascript("window.kokoroReader.getActivePosition();")
+            pos = await client.run_javascript("window.minReader.getActivePosition();")
             base_wid = (
                 pos.get("word_id")
                 if isinstance(pos, dict) and isinstance(pos.get("word_id"), int)
@@ -1971,7 +1955,7 @@ async def reader_page() -> None:
             # Focus Mode toggle (F key)
             ui.button(
                 icon="fullscreen",
-                on_click=lambda: client.run_javascript("window.kokoroReader.toggleFocusMode();"),
+                on_click=lambda: client.run_javascript("window.minReader.toggleFocusMode();"),
             ).props("flat round dense size=sm").tooltip("Focus mode (F)")
 
             # Theme picker popover with live mini preview cards (Dark & Light sections)
@@ -2055,7 +2039,7 @@ async def reader_page() -> None:
     # Initial render
     await render_book_view(0)
     _update_hc_visibility()
-    client.run_javascript(f"window.kokoroReader.applyTheme({json.dumps(state.theme)});")
+    client.run_javascript(f"window.minReader.applyTheme({json.dumps(state.theme)});")
     _apply_typography()
     asyncio.create_task(_load_voices_async())
     asyncio.create_task(load_local_fonts(silent_only=True))
