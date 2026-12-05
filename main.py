@@ -40,7 +40,7 @@ from parser import (
     parse_book_bytes,
     parse_pdf_page_async,
 )
-from tts import DEFAULT_HF_TOKEN, DEFAULT_VOICE, SynthesizedSentence, TTSEngine
+from tts import DEFAULT_HF_TOKEN, DEFAULT_VOICE, SynthesizedSentence, TTSEngine, verify_hf_token_async
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -1799,13 +1799,33 @@ async def reader_page() -> None:
                     tts_engine.set_hf_token(state.hf_token)
                     state.loaded_synth = None
 
-                ui.input(
-                    label="Hugging Face Token (voice cloning)",
-                    value=state.hf_token,
-                    password=True,
-                    password_toggle_button=True,
-                    on_change=_on_hf_token_change,
-                ).props("dense outlined").classes("w-full text-xs")
+                async def _test_hf_token() -> None:
+                    try:
+                        username, has_cloning = await verify_hf_token_async(state.hf_token)
+                        if has_cloning is True:
+                            ui.notify(f"Connected to Hugging Face as @{username} (voice cloning unlocked)", type="positive")
+                        elif has_cloning is False:
+                            ui.notify(
+                                f"Connected as @{username}, but accept kyutai/pocket-tts terms on Hugging Face to enable voice cloning",
+                                type="warning",
+                                timeout=8000,
+                            )
+                        else:
+                            ui.notify(f"Connected to Hugging Face as @{username}", type="positive")
+                    except Exception as exc:
+                        ui.notify(f"Hugging Face error: {exc}", type="negative")
+
+                with ui.row().classes("w-full items-center gap-1 no-wrap"):
+                    ui.input(
+                        label="HF Token (voice cloning)",
+                        value=state.hf_token,
+                        password=True,
+                        password_toggle_button=True,
+                        on_change=_on_hf_token_change,
+                    ).props("dense outlined").classes("flex-1 text-xs")
+                    ui.button("Test", on_click=_test_hf_token).props(
+                        "flat dense no-caps size=sm"
+                    ).classes("control-pill px-2 text-xs")
             vlm_panel.set_visibility(False)
 
             # In-book search (press / or Ctrl+K)

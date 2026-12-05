@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import httpx
 import numpy as np
 import soundfile as sf
 from pocket_tts import TTSModel
@@ -91,6 +92,31 @@ def make_cache_key(
     # Speed is applied natively via browser audio.playbackRate (0ms, no re-synthesis needed).
     raw = f"{book_id}:{chapter_id}:{sentence_id}:{voice}:{text}"
     return hashlib.sha1(raw.encode()).hexdigest()[:16]
+
+
+async def verify_hf_token_async(token: str) -> tuple[str, bool | None]:
+    """Verify a Hugging Face token and check access to gated kyutai/pocket-tts voice-cloning weights."""
+    tok = (token or "").strip()
+    if not tok:
+        raise RuntimeError("Hugging Face token is not set.")
+    headers = {"Authorization": f"Bearer {tok}"}
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        resp = await client.get("https://huggingface.co/api/whoami-v2", headers=headers)
+        if resp.status_code == 401:
+            raise RuntimeError("Invalid Hugging Face token.")
+        resp.raise_for_status()
+        username = str((resp.json() or {}).get("name") or "user")
+
+        gate = await client.head(
+            "https://huggingface.co/kyutai/pocket-tts/resolve/main/languages/english/model.safetensors",
+            headers=headers,
+            follow_redirects=False,
+        )
+        if gate.status_code in (200, 302, 307):
+            return username, True
+        if gate.status_code == 403:
+            return username, False
+        return username, None
 
 
 class TTSEngine:
