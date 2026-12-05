@@ -959,6 +959,13 @@ html, body {
   padding: 0 2px;
 }
 
+.queue-paused {
+  color: var(--accent);
+  font-weight: 600;
+  font-size: 0.68rem;
+  padding: 0 3px;
+}
+
 .queue-count {
   color: var(--text-secondary);
   opacity: 0.75;

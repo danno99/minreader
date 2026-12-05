@@ -568,6 +568,7 @@ async def reader_page() -> None:
     book_generation = 0
     inflight_llm_count = 0
     lookup_inflight = 0
+    parse_paused = False
 
     def _queue_priority_key(page_idx: int) -> tuple[int, int]:
         return (abs(page_idx - state.chapter_idx), 0 if page_idx >= state.chapter_idx else 1)
@@ -643,12 +644,29 @@ async def reader_page() -> None:
         if cancelled:
             await asyncio.gather(*cancelled, return_exceptions=True)
 
+    async def toggle_parse_pause() -> None:
+        nonlocal parse_paused
+        parse_paused = not parse_paused
+        if parse_paused:
+            await _preempt_background_pages()
+        elif state.book.source_format == "pdf" and state.background_parse and not pending_pages:
+            _enqueue_full_book(state.book)
+        else:
+            _pump_queue(state.book)
+        _update_header_status()
+
     def _pump_queue(book: Book) -> None:
         """Fill free LLM_PARALLEL slots with whichever queued pages are closest to state.chapter_idx."""
         if state.book is not book or book.source_format != "pdf" or not book.pdf_bytes:
             return
         while lookup_inflight == 0 and len(active_workers) < LLM_PARALLEL and pending_pages:
-            next_page = min(pending_pages, key=_queue_priority_key)
+            if parse_paused:
+                urgent = [p for p in pending_pages if p in page_waiters]
+                if not urgent:
+                    break
+                next_page = min(urgent, key=_queue_priority_key)
+            else:
+                next_page = min(pending_pages, key=_queue_priority_key)
             pending_pages.discard(next_page)
             if not (0 <= next_page < len(book.chapters)) or book.chapters[next_page].is_parsed:
                 _resolve_waiters(next_page)
@@ -737,7 +755,6 @@ async def reader_page() -> None:
 
     async def _parse_page(book: Book, page_idx: int) -> None:
         """Enqueue a LLM_PARALLEL batch starting at page_idx and await only page_idx itself."""
-        _schedule_batch(book, page_idx)
         if not (0 <= page_idx < len(book.chapters)) or book.chapters[page_idx].is_parsed:
             return
 
@@ -745,6 +762,9 @@ async def reader_page() -> None:
         fut: asyncio.Future = loop.create_future()
         page_waiters.setdefault(page_idx, []).append(fut)
         try:
+            _schedule_batch(book, page_idx)
+            if book.chapters[page_idx].is_parsed:
+                return
             await fut
         finally:
             waiters = page_waiters.get(page_idx)
@@ -891,6 +911,7 @@ async def reader_page() -> None:
         if not state.book.book_id or total == 0:
             header_queue_html.set_content("")
             header_queue_html.set_visibility(False)
+            parse_pause_btn.set_visibility(False)
             header_status_label.set_text("")
             header_status_label.set_visibility(False)
             header_queue_tooltip.set_text("")
@@ -906,6 +927,8 @@ async def reader_page() -> None:
             ]
             if active or queued:
                 chips: list[str] = []
+                if parse_paused and not active:
+                    chips.append('<span class="queue-paused">Paused</span>')
                 for p in active:
                     chips.append(f'<span class="queue-chip is-active">{p}</span>')
                 if active and queued:
@@ -931,10 +954,14 @@ async def reader_page() -> None:
                 )
                 header_queue_html.set_content(strip_html)
                 header_queue_html.set_visibility(True)
+                parse_pause_btn.props(f'icon={"play_arrow" if parse_paused else "pause"}')
+                parse_pause_btn.set_visibility(True)
                 header_status_label.set_text("")
                 header_status_label.set_visibility(False)
 
                 tip_lines: list[str] = []
+                if parse_paused and not active:
+                    tip_lines.append("Queue paused (click ▶ to resume)")
                 if active:
                     tip_lines.append("Processing now: " + ", ".join(f"Page {p}" for p in active))
                 if queued:
@@ -952,6 +979,7 @@ async def reader_page() -> None:
 
         header_queue_html.set_content("")
         header_queue_html.set_visibility(False)
+        parse_pause_btn.set_visibility(False)
         header_queue_tooltip.set_text("")
         header_queue_tooltip.set_visibility(False)
         if suffix:
@@ -1103,8 +1131,9 @@ async def reader_page() -> None:
                                     ui.element("div").classes("library-progress-fill").style(f"width: {pct:.1f}%;")
 
     def show_library() -> None:
-        nonlocal in_library, book_generation, active_chapter_btn_idx
+        nonlocal in_library, book_generation, active_chapter_btn_idx, parse_paused
         book_generation += 1
+        parse_paused = False
         _cancel_all_work()
         flush_pending_saves()
         on_close_lookup()
@@ -1122,6 +1151,7 @@ async def reader_page() -> None:
         _set_reader_chrome(False)
         hc_btn.set_visibility(False)
         header_queue_html.set_visibility(False)
+        parse_pause_btn.set_visibility(False)
         header_status_label.set_visibility(False)
         header_queue_tooltip.set_visibility(False)
         book_title_label.set_text("Library")
@@ -1134,6 +1164,8 @@ async def reader_page() -> None:
         ui.notify(f"Removed “{title}” from cache", type="info")
 
     async def _open_book(book: Book, from_cache: bool, expected_gen: int) -> None:
+        nonlocal parse_paused
+        parse_paused = False
         _hide_library()
         media_store.clear()
         media_store.update(book.media)
@@ -1862,6 +1894,12 @@ async def reader_page() -> None:
                 header_status_label = ui.label("").classes("subtle-meta truncate whitespace-nowrap")
                 header_queue_tooltip = ui.tooltip("").classes("text-xs whitespace-pre-line")
                 header_queue_tooltip.set_visibility(False)
+            parse_pause_btn = (
+                ui.button(icon="pause", on_click=toggle_parse_pause)
+                .props("flat round dense size=xs")
+                .tooltip("Pause / resume parsing")
+            )
+            parse_pause_btn.set_visibility(False)
 
         with ui.row().classes("items-center gap-2.5 no-wrap"):
             # View mode segmented pill (Scroll | Page)
