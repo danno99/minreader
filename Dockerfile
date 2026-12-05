@@ -4,9 +4,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     MINREADER_HOST=0.0.0.0 \
     MINREADER_PORT=7777 \
-    MINREADER_CACHE_DIR=/data/cache/books \
-    MINREADER_VOICES_DIR=/data/cache/voices \
-    MINREADER_SETTINGS_PATH=/data/cache/settings.json \
+    MINREADER_DATA_DIR=/data/cache \
     HF_HOME=/data/cache/huggingface
 
 WORKDIR /app

@@ -193,8 +193,8 @@ async def get_media(media_id: str) -> Response:
     )
 
 
-def _render_chapter_html(chapter: Chapter, chapter_idx: int) -> str:
-    """Render a chapter's HTML (directly from Markdown-rendered HTML for PDFs, or blocks for EPUBs)."""
+def _render_chapter_html(chapter: Chapter) -> str:
+    """Render a chapter's pre-built HTML (or waiting placeholder for unparsed PDF pages)."""
     if not chapter.is_parsed:
         return (
             f'<h1 class="reader-chapter-title">{html.escape(chapter.title)}</h1>\n'
@@ -202,48 +202,7 @@ def _render_chapter_html(chapter: Chapter, chapter_idx: int) -> str:
             f'<span>Waiting to parse {html.escape(chapter.title)}...</span>'
             f"</p>"
         )
-    if chapter.rendered_html:
-        return chapter.rendered_html
-
-    parts = [f'<h1 class="reader-chapter-title">{html.escape(chapter.title)}</h1>']
-
-    paragraphs: dict[int, list[Sentence]] = {}
-    for sent in chapter.sentences:
-        paragraphs.setdefault(sent.paragraph_index, []).append(sent)
-
-    def _spans_for_paragraph(p_idx: int, join_sentences: str = " ") -> str:
-        sent_chunks: list[str] = []
-        for sent in paragraphs.get(p_idx, []):
-            spans = [
-                f'<span class="w" id="w{chapter_idx}-{w.word_id}">{html.escape(w.text)}</span>'
-                for w in sent.words
-            ]
-            if spans:
-                sent_chunks.append(" ".join(spans))
-        return join_sentences.join(sent_chunks)
-
-    if chapter.blocks:
-        for blk in chapter.blocks:
-            if blk.kind == "image" and blk.media_id:
-                alt = html.escape(blk.alt or "Document figure")
-                parts.append(
-                    f'<figure class="reader-figure">'
-                    f'<img src="/api/media/{html.escape(blk.media_id)}" alt="{alt}" loading="lazy" />'
-                    f"</figure>"
-                )
-            elif blk.paragraph_index is not None:
-                inner = _spans_for_paragraph(blk.paragraph_index)
-                if not inner:
-                    continue
-                if blk.kind == "heading":
-                    parts.append(f'<h2 class="reader-subheading">{inner}</h2>')
-                else:
-                    parts.append(f'<p class="reader-paragraph">{inner}</p>')
-    else:
-        for p_idx in sorted(paragraphs.keys()):
-            parts.append(f'<p class="reader-paragraph">{_spans_for_paragraph(p_idx)}</p>')
-
-    return "\n".join(parts)
+    return chapter.rendered_html or f'<h1 class="reader-chapter-title">{html.escape(chapter.title)}</h1>'
 
 
 def _render_book_continuous_html(book: Book) -> str:
@@ -251,7 +210,7 @@ def _render_book_continuous_html(book: Book) -> str:
     sections: list[str] = []
     for idx, ch in enumerate(book.chapters):
         parsed_attr = "1" if ch.is_parsed else "0"
-        inner = _render_chapter_html(ch, idx)
+        inner = _render_chapter_html(ch)
         sections.append(
             f'<section id="chapter-{idx}" data-chapter="{idx}" '
             f'data-parsed="{parsed_attr}" class="reader-section">{inner}</section>'
@@ -730,7 +689,7 @@ async def reader_page() -> None:
                     except Exception:
                         pass
                 if state.continuous_scroll and 0 <= page_idx < len(book.chapters):
-                    inner = _render_chapter_html(book.chapters[page_idx], page_idx)
+                    inner = _render_chapter_html(book.chapters[page_idx])
                     try:
                         client.run_javascript(
                             f"window.minReader.updateSectionHtml({page_idx}, {json.dumps(inner)});"
@@ -745,12 +704,12 @@ async def reader_page() -> None:
             logger.warning("Page %d parse failed: %s", page_idx + 1, exc)
         finally:
             _set_llm_busy(-1)
-            if page_idx in in_progress_pages:
-                in_progress_pages.remove(page_idx)
             if active_workers.get(page_idx) is asyncio.current_task():
                 active_workers.pop(page_idx, None)
-            _resolve_waiters(page_idx, err)
             if state.book is book:
+                if page_idx in in_progress_pages:
+                    in_progress_pages.remove(page_idx)
+                _resolve_waiters(page_idx, err)
                 _pump_queue(book)
             else:
                 try:
@@ -845,7 +804,7 @@ async def reader_page() -> None:
             if not preserve_scroll_dom:
                 client.run_javascript(f"window.minReader.scrollToChapter({chapter_idx}, true);")
         elif not ch.is_parsed and state.book.source_format == "pdf":
-            canvas_html.set_content(_render_chapter_html(ch, chapter_idx))
+            canvas_html.set_content(_render_chapter_html(ch))
 
         if not ch.is_parsed and state.book.source_format == "pdf":
             if not state.book.pdf_bytes:
@@ -874,7 +833,7 @@ async def reader_page() -> None:
                 if not state.continuous_scroll:
                     canvas_html.set_content(
                         f'<h1 class="reader-chapter-title">{html.escape(ch.title)}</h1>'
-                        f'<p class="reader-paragraph">Error: {html.escape(str(exc))}</p>'
+                        f'<p>Error: {html.escape(str(exc))}</p>'
                     )
                 return
             if gen != state.synth_generation:
@@ -882,7 +841,7 @@ async def reader_page() -> None:
             ch = state.book.chapters[chapter_idx]
 
         if not state.continuous_scroll:
-            canvas_html.set_content(_render_chapter_html(ch, chapter_idx))
+            canvas_html.set_content(_render_chapter_html(ch))
         elif not preserve_scroll_dom:
             client.run_javascript(f"window.minReader.scrollToChapter({chapter_idx}, true);")
 
@@ -1181,6 +1140,7 @@ async def reader_page() -> None:
         library_uploader.reset()
         search_input.set_value("")
         refresh_chapter_list()
+        drawer.show()
         _update_hc_visibility()
         if state.hardcover_token.strip() and book.book_id:
             if state.hardcover_book:

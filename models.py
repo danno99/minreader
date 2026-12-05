@@ -109,42 +109,12 @@ class MediaItem:
 
 
 @dataclass(slots=True)
-class ContentBlock:
-    """An ordered display block within a chapter (text paragraph, heading, or image)."""
-
-    kind: str  # "paragraph", "heading", or "image"
-    paragraph_index: int | None = None
-    media_id: str | None = None
-    alt: str = ""
-
-    def to_dict(self) -> dict[str, Any]:
-        d: dict[str, Any] = {"kind": self.kind}
-        if self.paragraph_index is not None:
-            d["paragraph_index"] = self.paragraph_index
-        if self.media_id is not None:
-            d["media_id"] = self.media_id
-        if self.alt:
-            d["alt"] = self.alt
-        return d
-
-    @classmethod
-    def from_dict(cls, d: dict[str, Any]) -> ContentBlock:
-        return cls(
-            kind=str(d["kind"]),
-            paragraph_index=d.get("paragraph_index"),
-            media_id=d.get("media_id"),
-            alt=str(d.get("alt", "")),
-        )
-
-
-@dataclass(slots=True)
 class Chapter:
     """A readable chapter (EPUB) or page within a chapter group (PDF)."""
 
     chapter_id: int
     title: str
     sentences: list[Sentence] = field(default_factory=list)
-    blocks: list[ContentBlock] = field(default_factory=list)
     is_parsed: bool = True
     group_title: str = ""
     rendered_html: str = ""
@@ -175,8 +145,6 @@ class Chapter:
         }
         if self.sentences:
             d["sentences"] = [s.to_dict() for s in self.sentences]
-        if self.blocks:
-            d["blocks"] = [b.to_dict() for b in self.blocks]
         if not self.is_parsed:
             d["is_parsed"] = False
         if self.group_title:
@@ -191,7 +159,6 @@ class Chapter:
             chapter_id=int(d["chapter_id"]),
             title=str(d["title"]),
             sentences=[Sentence.from_dict(s) for s in d.get("sentences", [])],
-            blocks=[ContentBlock.from_dict(b) for b in d.get("blocks", [])],
             is_parsed=bool(d.get("is_parsed", True)),
             group_title=str(d.get("group_title", "")),
             rendered_html=str(d.get("rendered_html", "")),

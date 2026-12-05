@@ -403,7 +403,6 @@ html, body {
   transition: max-width 180ms ease, flex-basis 180ms ease, line-height 150ms ease;
 }
 
-.reader-canvas.para-indented .reader-paragraph,
 .reader-canvas.para-indented > section > p,
 .reader-canvas.para-indented > p {
   text-indent: 1.6em;
@@ -466,20 +465,6 @@ html, body {
   font-style: italic;
   display: flex;
   align-items: center;
-}
-
-.reader-paragraph {
-  margin-bottom: 1.25em;
-  text-wrap: pretty;
-}
-
-.reader-subheading {
-  font-size: 1.22em;
-  font-weight: 650;
-  line-height: 1.35;
-  margin-top: 1.6em;
-  margin-bottom: 0.7em;
-  color: var(--text-primary);
 }
 
 .reader-figure {

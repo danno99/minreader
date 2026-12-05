@@ -22,5 +22,8 @@ jobs:
       - name: Install Python dependencies
         run: pip install . --extra-index-url https://download.pytorch.org/whl/cpu
 
-      - name: Run unit tests
-        run: python -m unittest discover -s tests -v
+      - name: Syntax & unit tests
+        run: |
+          python -m py_compile main.py parser.py tts.py models.py hardcover.py
+          node --check static/reader.js
+          python -m unittest discover -s tests -v

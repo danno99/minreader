@@ -355,7 +355,16 @@ def _is_skipped_text_node(node: NavigableString) -> bool:
 
 
 def _decorate_soup(soup: BeautifulSoup) -> None:
-    """Enhance code language badges, figure captions, and callout blockquotes in-place."""
+    """Enhance code language badges, figure captions, callout blockquotes, and external links in-place."""
+    # Open external links in a new tab so clicking a link never navigates away from the reader.
+    for a in soup.find_all("a"):
+        href = str(a.get("href") or "").strip()
+        if href.startswith(("http://", "https://")):
+            a["target"] = "_blank"
+            a["rel"] = "noopener noreferrer"
+        else:
+            a.unwrap()
+
     # Tag <pre> blocks with data-lang for syntax highlighting & language badge.
     for pre in soup.find_all("pre"):
         code = pre.find("code")
@@ -405,16 +414,18 @@ def _wrap_soup_to_chapter(
     title: str,
     soup: BeautifulSoup,
     include_header: bool = True,
+    root: object | None = None,
 ) -> Chapter:
     """Wrap readable words in clickable spans while skipping code/math blocks and building TTS sentences."""
-    _decorate_soup(soup)
+    target = root if root is not None else soup
+    _decorate_soup(target)
 
     sentences: list[Sentence] = []
     word_id = 0
     sentence_id = 0
     para_idx = 0
 
-    for tag in soup.find_all(_BLOCK_TAGS):
+    for tag in target.find_all(_BLOCK_TAGS):
         if tag.find(_BLOCK_TAGS) or tag.find_parent("pre"):
             continue
         if tag.name == "p":
@@ -489,12 +500,13 @@ def _wrap_soup_to_chapter(
             text_node.replace_with(*parts)
 
     header_html = f'<h1 class="reader-chapter-title">{html.escape(title)}</h1>\n' if include_header else ""
+    body_html = "".join(str(c) for c in target.contents) if root is not None else str(soup)
     return Chapter(
         chapter_id=chapter_id,
         title=title,
         sentences=sentences,
         is_parsed=True,
-        rendered_html=f"{header_html}{soup}",
+        rendered_html=f"{header_html}{body_html}",
     )
 
 
@@ -909,7 +921,14 @@ def _extract_page_images(
         if overlaps_raster:
             continue
         # Require enough vector paths to be a diagram/chart (filters out 1-4 path callout/code box frames).
-        path_count = sum(1 for d in drawings if d.get("rect") and not (rect & d["rect"]).is_empty)
+        # Use explicit bounds check so 0-height horizontal / 0-width vertical lines are counted accurately.
+        x0, y0, x1, y1 = rect.x0 - 1, rect.y0 - 1, rect.x1 + 1, rect.y1 + 1
+        path_count = sum(
+            1
+            for d in drawings
+            if (dr := d.get("rect")) is not None
+            and dr.x1 >= x0 and dr.x0 <= x1 and dr.y1 >= y0 and dr.y0 <= y1
+        )
         if path_count < 6:
             continue
         # Skip dense prose/table boxes (diagrams have sparse labels relative to area).
@@ -1001,7 +1020,7 @@ def _prepare_epub_soup(
     html_bytes: bytes,
     item_href: str,
     href_to_media_id: dict[str, str],
-) -> tuple[str | None, BeautifulSoup, bool]:
+) -> tuple[str | None, BeautifulSoup, object, bool]:
     """Sanitize EPUB chapter HTML while preserving rich formatting (bold, italic, code, lists, tables, figures)."""
     soup = BeautifulSoup(html_bytes, "html.parser")
     for tag in soup(list(_EPUB_DROP_TAGS)):
@@ -1074,10 +1093,8 @@ def _prepare_epub_soup(
             if _normalize_whitespace(div.get_text(" ", strip=True)):
                 div.name = "p"
 
-    # Unwrap outer <body> so rendered_html only contains clean inner HTML.
-    body_soup = BeautifulSoup("".join(str(c) for c in body.contents), "html.parser")
-    has_content = has_media or bool(_normalize_whitespace(body_soup.get_text(" ", strip=True)))
-    return heading_title, body_soup, has_content
+    has_content = has_media or bool(_normalize_whitespace(body.get_text(" ", strip=True)))
+    return heading_title, soup, body, has_content
 
 
 def parse_epub(path: str | Path, book_id: str | None = None) -> Book:
@@ -1137,7 +1154,7 @@ def parse_epub(path: str | Path, book_id: str | None = None) -> Book:
     chapter_id = 0
     for item in ordered_items:
         item_name = item.get_name()
-        heading_title, body_soup, has_content = _prepare_epub_soup(
+        heading_title, soup, body, has_content = _prepare_epub_soup(
             item.get_content(), item_name, href_to_media_id
         )
         if not has_content:
@@ -1150,12 +1167,12 @@ def parse_epub(path: str | Path, book_id: str | None = None) -> Book:
             or f"Chapter {chapter_id + 1}"
         )
         # Avoid repeating the chapter title if the EPUB already starts with a matching heading.
-        first_h = body_soup.find(["h1", "h2"])
+        first_h = body.find(["h1", "h2"])
         include_header = not (
             first_h is not None
             and _normalize_whitespace(first_h.get_text(" ", strip=True)).lower() == chap_title.lower()
         )
-        chapter = _wrap_soup_to_chapter(chapter_id, chap_title, body_soup, include_header=include_header)
+        chapter = _wrap_soup_to_chapter(chapter_id, chap_title, soup, include_header=include_header, root=body)
         if chapter.sentences or chapter.rendered_html.strip():
             chapters.append(chapter)
             chapter_id += 1

@@ -12,6 +12,7 @@
     lastScrollTime: 0,
     scrollCheckTimer: null,
     focusPeekTimer: null,
+    pendingMetaHandler: null,
     lastReportedChapter: null,
     sections: null,
     requestedChapters: new Set(),
@@ -118,6 +119,10 @@
         }
       };
 
+      if (state.pendingMetaHandler) {
+        audio.removeEventListener('loadedmetadata', state.pendingMetaHandler);
+        state.pendingMetaHandler = null;
+      }
       if (audio.dataset.srcUrl === url && audio.readyState >= 1) {
         startPlayback();
       } else {
@@ -126,8 +131,10 @@
         audio.load();
         const onMeta = () => {
           audio.removeEventListener('loadedmetadata', onMeta);
+          if (state.pendingMetaHandler === onMeta) state.pendingMetaHandler = null;
           startPlayback();
         };
+        state.pendingMetaHandler = onMeta;
         audio.addEventListener('loadedmetadata', onMeta);
       }
     },
@@ -290,10 +297,12 @@
       state.requestedChapters.clear();
       state.lastReportedChapter = null;
       state.sections = document.querySelectorAll('.reader-section');
+      attachContentObservers();
     },
 
     applyTheme(theme) {
       document.documentElement.setAttribute('data-theme', theme);
+      attachContentObservers();
     },
 
     applyTypography(fontCss, fontSizePx, maxWidth, lineHeight, textAlign, paraStyle, twoColumn) {
@@ -415,7 +424,7 @@
   function getBlockContext(node) {
     const el = (node && node.nodeType === 1) ? node : (node ? node.parentElement : null);
     if (!el) return '';
-    const block = el.closest('p, li, blockquote, pre, h1, h2, h3, h4');
+    const block = el.closest('p, li, blockquote, pre, h1, h2, h3, h4, figcaption, td, th, dt, dd');
     return block ? (block.innerText || block.textContent || '').trim() : '';
   }
 
@@ -507,7 +516,7 @@
   // - Alt+Click -> instant word lookup without moving cursor
   document.addEventListener('click', function(e) {
     const target = e.target.closest('.w');
-    if (!target || !target.closest('.reader-canvas')) return;
+    if (!target || !target.closest('.reader-canvas') || target.closest('a[href]')) return;
     if (e.detail >= 2 || wasDragSelect) {
       cancelPendingWordClick();
       return;
@@ -586,29 +595,38 @@
 
   function renderMathIn(root) {
     if (typeof window.renderMathInElement !== 'function' || !root) return;
+    const opts = {
+      delimiters: [
+        { left: '$$', right: '$$', display: true },
+        { left: '$', right: '$', display: false },
+        { left: '\\(', right: '\\)', display: false },
+        { left: '\\[', right: '\\]', display: true },
+      ],
+      ignoredTags: ['script', 'noscript', 'style', 'textarea', 'pre', 'code'],
+      throwOnError: false,
+    };
     try {
-      window.renderMathInElement(root, {
-        delimiters: [
-          { left: '$$', right: '$$', display: true },
-          { left: '$', right: '$', display: false },
-          { left: '\\(', right: '\\)', display: false },
-          { left: '\\[', right: '\\]', display: true },
-        ],
-        ignoredTags: ['script', 'noscript', 'style', 'textarea', 'pre', 'code'],
-        throwOnError: false,
-      });
+      if (root.classList && root.classList.contains('lookup-body')) {
+        if (root.dataset.katex === '1') return;
+        root.dataset.katex = '1';
+        window.renderMathInElement(root, opts);
+        return;
+      }
+      const nodes = root.querySelectorAll('.reader-math:not([data-katex="1"]), .reader-inline-math:not([data-katex="1"])');
+      for (let i = 0; i < nodes.length; i++) {
+        nodes[i].dataset.katex = '1';
+        window.renderMathInElement(nodes[i], opts);
+      }
     } catch (e) {}
   }
 
   function enhanceContent(root) {
-    if (!root) return;
-    const codes = root.querySelectorAll ? root.querySelectorAll('pre > code') : [];
+    if (!root || !root.querySelectorAll) return;
+    const codes = root.querySelectorAll('pre > code:not([data-hl="1"])');
     for (let i = 0; i < codes.length; i++) {
       highlightCodeBlock(codes[i]);
     }
-    if (root.querySelector && (root.querySelector('.reader-math, .reader-inline-math') || root.classList.contains('lookup-body'))) {
-      renderMathIn(root);
-    }
+    renderMathIn(root);
   }
 
   function attachContentObservers() {
@@ -619,11 +637,17 @@
       enhanceContent(el);
       let rafPending = false;
       const obs = new MutationObserver(() => {
+        if (el.classList.contains('lookup-body')) el.dataset.katex = '0';
         if (rafPending) return;
         rafPending = true;
         requestAnimationFrame(() => {
           rafPending = false;
-          enhanceContent(el);
+          obs.disconnect();
+          try {
+            enhanceContent(el);
+          } finally {
+            obs.observe(el, { childList: true, subtree: true });
+          }
         });
       });
       obs.observe(el, { childList: true, subtree: true });
@@ -672,7 +696,10 @@
 
   // Keyboard shortcuts: Space, ArrowLeft/Right, Shift+ArrowLeft/Right, [ / ], F (focus), / or Ctrl+K (search), Esc.
   document.addEventListener('keydown', function(e) {
+    const lib = document.querySelector('.library-view');
+    const inLibrary = Boolean(lib && lib.offsetParent !== null);
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+      if (inLibrary) return;
       e.preventDefault();
       if (typeof emitEvent === 'function') emitEvent('open-search', {});
       return;
@@ -693,6 +720,7 @@
       }
       return;
     }
+    if (inLibrary) return;
     if (!e.ctrlKey && !e.metaKey && !e.altKey && (e.key === 'f' || e.key === 'F')) {
       e.preventDefault();
       window.minReader.toggleFocusMode();

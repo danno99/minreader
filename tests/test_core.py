@@ -11,7 +11,7 @@ import pymupdf
 from ebooklib import epub
 
 import parser as reader_parser
-from models import Book, Chapter, ContentBlock, MediaItem, Sentence, Word
+from models import Book, Chapter, MediaItem, Sentence, Word
 from tts import _SPACED_DASH_RE, _prepare_spoken_text
 
 
@@ -29,12 +29,9 @@ class TestCore(unittest.TestCase):
             chapter_id=0,
             title="Page 1",
             sentences=[sent],
-            blocks=[
-                ContentBlock(kind="paragraph", paragraph_index=0),
-                ContentBlock(kind="image", media_id="abc-img0", alt="Figure 1"),
-            ],
             is_parsed=True,
             group_title="Chapter 1",
+            rendered_html='<p><span class="w" id="w0-0">Hello</span></p>',
         )
         book = Book(
             book_id="deadbeef",
@@ -169,9 +166,9 @@ class TestCore(unittest.TestCase):
             ch = Chapter(
                 chapter_id=0,
                 title="Page 1",
-                blocks=[ContentBlock(kind="image", media_id=media.media_id, alt="Diagram")],
                 is_parsed=True,
                 group_title="Chapter 1",
+                rendered_html=f'<figure class="reader-figure"><img src="/api/media/{media.media_id}" /></figure>',
             )
             book = Book(
                 book_id="sha256test",
