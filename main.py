@@ -577,7 +577,7 @@ async def reader_page() -> None:
         nonlocal inflight_llm_count
         inflight_llm_count = max(0, inflight_llm_count + delta)
         try:
-            header_spinner.set_visibility(inflight_llm_count > 0)
+            header_spinner.set_visibility(inflight_llm_count > 0 and not header_queue_bar.visible)
         except Exception:
             pass
 
@@ -910,8 +910,7 @@ async def reader_page() -> None:
         total = len(state.book.chapters)
         if not state.book.book_id or total == 0:
             header_queue_html.set_content("")
-            header_queue_html.set_visibility(False)
-            parse_pause_btn.set_visibility(False)
+            header_queue_bar.set_visibility(False)
             header_status_label.set_text("")
             header_status_label.set_visibility(False)
             header_queue_tooltip.set_text("")
@@ -933,7 +932,7 @@ async def reader_page() -> None:
                     chips.append(f'<span class="queue-chip is-active">{p}</span>')
                 if active and queued:
                     chips.append('<span class="queue-flow">‹‹</span>')
-                max_queued = 5
+                max_queued = 4
                 for idx, p in enumerate(queued[:max_queued]):
                     if idx > 0:
                         chips.append('<span class="queue-sep">‹</span>')
@@ -942,32 +941,35 @@ async def reader_page() -> None:
                     chips.append(f'<span class="queue-more">+{len(queued) - max_queued}</span>')
                 pct = (parsed / total * 100.0) if total else 0.0
                 strip_html = (
-                    '<span class="queue-strip">'
-                    '<span class="queue-bracket">[</span>'
                     f'{"".join(chips)}'
-                    '<span class="queue-bracket">]</span>'
                     f'<span class="queue-count">{parsed}/{total}</span>'
                     '<span class="queue-progress-track">'
                     f'<span class="queue-progress-fill" style="width:{pct:.1f}%"></span>'
                     "</span>"
-                    "</span>"
                 )
                 header_queue_html.set_content(strip_html)
-                header_queue_html.set_visibility(True)
-                parse_pause_btn.props(f'icon={"play_arrow" if parse_paused else "pause"}')
-                parse_pause_btn.set_visibility(True)
+                header_queue_bar.set_visibility(True)
+                header_spinner.set_visibility(False)
+                if parse_paused:
+                    parse_pause_btn.set_text("Resume")
+                    parse_pause_btn.props("icon=play_arrow")
+                    parse_pause_btn.classes(add="is-paused")
+                else:
+                    parse_pause_btn.set_text("Pause")
+                    parse_pause_btn.props("icon=pause")
+                    parse_pause_btn.classes(remove="is-paused")
                 header_status_label.set_text("")
                 header_status_label.set_visibility(False)
 
                 tip_lines: list[str] = []
                 if parse_paused and not active:
-                    tip_lines.append("Queue paused (click ▶ to resume)")
+                    tip_lines.append("Background parsing paused")
                 if active:
                     tip_lines.append("Processing now: " + ", ".join(f"Page {p}" for p in active))
                 if queued:
                     tip_shown = " → ".join(f"Page {p}" for p in queued[:20])
                     tip_extra = f" (+{len(queued) - 20} more)" if len(queued) > 20 else ""
-                    tip_lines.append(f"Up next (order): {tip_shown}{tip_extra}")
+                    tip_lines.append(f"Up next: {tip_shown}{tip_extra}")
                 tip_lines.append(f"Progress: {parsed}/{total} pages parsed")
                 header_queue_tooltip.set_text("\n".join(tip_lines))
                 header_queue_tooltip.set_visibility(True)
@@ -978,8 +980,7 @@ async def reader_page() -> None:
             text = f"{total} chapters"
 
         header_queue_html.set_content("")
-        header_queue_html.set_visibility(False)
-        parse_pause_btn.set_visibility(False)
+        header_queue_bar.set_visibility(False)
         header_queue_tooltip.set_text("")
         header_queue_tooltip.set_visibility(False)
         if suffix:
@@ -1150,8 +1151,7 @@ async def reader_page() -> None:
         active_chapter_btn_idx = None
         _set_reader_chrome(False)
         hc_btn.set_visibility(False)
-        header_queue_html.set_visibility(False)
-        parse_pause_btn.set_visibility(False)
+        header_queue_bar.set_visibility(False)
         header_status_label.set_visibility(False)
         header_queue_tooltip.set_visibility(False)
         book_title_label.set_text("Library")
@@ -1889,17 +1889,19 @@ async def reader_page() -> None:
             with ui.row().classes("items-center gap-1.5 no-wrap min-w-0 cursor-default"):
                 header_spinner = ui.spinner(size="xs", color="primary")
                 header_spinner.set_visibility(False)
-                header_queue_html = ui.html("", sanitize=False)
-                header_queue_html.set_visibility(False)
                 header_status_label = ui.label("").classes("subtle-meta truncate whitespace-nowrap")
-                header_queue_tooltip = ui.tooltip("").classes("text-xs whitespace-pre-line")
-                header_queue_tooltip.set_visibility(False)
-            parse_pause_btn = (
-                ui.button(icon="pause", on_click=toggle_parse_pause)
-                .props("flat round dense size=xs")
-                .tooltip("Pause / resume parsing")
-            )
-            parse_pause_btn.set_visibility(False)
+            with ui.element("div").classes("queue-strip") as header_queue_bar:
+                with ui.element("div").classes("queue-strip-info"):
+                    header_queue_html = ui.html("", sanitize=False).classes("queue-strip-inner")
+                    header_queue_tooltip = ui.tooltip("").classes("text-xs whitespace-pre-line")
+                    header_queue_tooltip.set_visibility(False)
+                parse_pause_btn = (
+                    ui.button("Pause", icon="pause", on_click=toggle_parse_pause)
+                    .props("flat dense no-caps size=xs")
+                    .classes("queue-toggle-btn")
+                    .tooltip("Pause or resume PDF parsing")
+                )
+            header_queue_bar.set_visibility(False)
 
         with ui.row().classes("items-center gap-2.5 no-wrap"):
             # View mode segmented pill (Scroll | Page)
