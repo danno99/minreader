@@ -569,7 +569,7 @@ async def reader_page() -> None:
 
     pending_pages: set[int] = set()
     in_progress_pages: list[int] = []
-    active_workers: set[asyncio.Task] = set()
+    active_workers: dict[int, asyncio.Task] = {}
     page_waiters: dict[int, list[asyncio.Future]] = {}
     chapter_buttons: dict[int, tuple[ui.button, str]] = {}
     chapter_expansions: dict[int, ui.expansion] = {}
@@ -620,7 +620,7 @@ async def reader_page() -> None:
 
     def _cancel_parse_tasks() -> None:
         pending_pages.clear()
-        for t in list(active_workers):
+        for t in list(active_workers.values()):
             if not t.done():
                 t.cancel()
         active_workers.clear()
@@ -655,7 +655,7 @@ async def reader_page() -> None:
                 continue
             in_progress_pages.append(next_page)
             task = asyncio.create_task(_run_page_worker(book, next_page))
-            active_workers.add(task)
+            active_workers[next_page] = task
         try:
             _update_header_status()
         except Exception:
@@ -722,7 +722,8 @@ async def reader_page() -> None:
             _set_vlm_busy(-1)
             if page_idx in in_progress_pages:
                 in_progress_pages.remove(page_idx)
-            active_workers.discard(asyncio.current_task())
+            if active_workers.get(page_idx) is asyncio.current_task():
+                active_workers.pop(page_idx, None)
             _resolve_waiters(page_idx, err)
             if state.book is book:
                 _pump_queue(book)
@@ -1275,6 +1276,17 @@ async def reader_page() -> None:
         lookup_generation += 1
         lookup_card.set_visibility(False)
 
+    async def _preempt_background_pages() -> None:
+        """Cancel in-flight background page parses (no active waiters) and re-queue them so lookups run immediately."""
+        cancelled: list[asyncio.Task] = []
+        for p_idx, task in list(active_workers.items()):
+            if p_idx not in page_waiters and not task.done():
+                task.cancel()
+                pending_pages.add(p_idx)
+                cancelled.append(task)
+        if cancelled:
+            await asyncio.gather(*cancelled, return_exceptions=True)
+
     async def on_lookup_request(e) -> None:
         nonlocal lookup_generation, lookup_inflight
         sel = str(e.args.get("text") or "").strip()
@@ -1290,6 +1302,7 @@ async def reader_page() -> None:
         lookup_card.set_visibility(True)
         lookup_inflight += 1
         try:
+            await _preempt_background_pages()
             answer_html = await explain_selection_async(
                 sel,
                 context=ctx,

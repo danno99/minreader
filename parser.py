@@ -446,6 +446,26 @@ def _chat_completions_url(base_url: str) -> str:
     return f"{url}/v1/chat/completions"
 
 
+_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>\s*", re.DOTALL | re.IGNORECASE)
+
+
+async def _post_chat_completion_async(
+    endpoint: str,
+    payload: dict,
+    headers: dict[str, str],
+) -> str:
+    """POST to /chat/completions with thinking disabled, falling back cleanly if a cloud API rejects extra kwargs."""
+    req_payload = {**payload, "chat_template_kwargs": {"enable_thinking": False}}
+    client = _get_http_client()
+    resp = await client.post(endpoint, json=req_payload, headers=headers)
+    if resp.status_code == 400:
+        resp = await client.post(endpoint, json=payload, headers=headers)
+    resp.raise_for_status()
+    data = resp.json()
+    content = str((data.get("choices") or [{}])[0].get("message", {}).get("content", "") or "")
+    return _THINK_BLOCK_RE.sub("", content).strip()
+
+
 async def _vlm_parse_page_async(
     page_png: bytes,
     vlm_url: str = DEFAULT_VLM_URL,
@@ -505,9 +525,7 @@ async def _vlm_parse_page_async(
         headers["Authorization"] = f"Bearer {vlm_api_key.strip()}"
 
     try:
-        resp = await _get_http_client().post(endpoint, json=payload, headers=headers)
-        resp.raise_for_status()
-        data = resp.json()
+        return await _post_chat_completion_async(endpoint, payload, headers)
     except asyncio.CancelledError:
         raise
     except Exception as exc:
@@ -515,8 +533,6 @@ async def _vlm_parse_page_async(
         raise RuntimeError(
             f"Vision API request failed at {endpoint}: {detail}"
         ) from exc
-
-    return str((data.get("choices") or [{}])[0].get("message", {}).get("content", "") or "")
 
 
 async def explain_selection_async(
@@ -565,16 +581,13 @@ async def explain_selection_async(
         headers["Authorization"] = f"Bearer {vlm_api_key.strip()}"
 
     try:
-        resp = await _get_http_client().post(endpoint, json=payload, headers=headers)
-        resp.raise_for_status()
-        data = resp.json()
+        raw_md = await _post_chat_completion_async(endpoint, payload, headers)
     except asyncio.CancelledError:
         raise
     except Exception as exc:
         detail = str(exc) or type(exc).__name__
         raise RuntimeError(f"Lookup failed at {endpoint}: {detail}") from exc
 
-    raw_md = str((data.get("choices") or [{}])[0].get("message", {}).get("content", "") or "").strip()
     if not raw_md:
         return "<p>No response returned.</p>"
     return markdown2.markdown(raw_md, extras=["fenced-code-blocks"])

@@ -22,7 +22,7 @@ A minimal, distraction-free, 100% Python **PDF & EPUB read-along web application
 
 ## Prerequisites
 
-- **Python 3.10–3.12** *(3.12 recommended for `onnxruntime` and `kokoro-onnx` wheels)*
+- **Python 3.10–3.13** *(3.12 recommended)*
 - **[`uv`](https://docs.astral.sh/uv/)** (recommended) or `pip`
 - **For PDF files:** An OpenAI-compatible vision API endpoint exposing `/v1/chat/completions`—e.g. a local `llama.cpp` vision server (`llama-server`, default `http://localhost:9000`) or a cloud provider. EPUB files work offline with no vision server.
 
@@ -48,10 +48,10 @@ cd minReader
 
 python3.12 -m venv .venv
 source .venv/bin/activate
-pip install .
+pip install . --extra-index-url https://download.pytorch.org/whl/cpu
 ```
 
-> **First run note:** On first launch, Pocket TTS downloads its ~100M-parameter model weights from Hugging Face automatically. (For custom `.wav` voice cloning, make sure you've accepted Kyutai's model terms on Hugging Face and run `hf auth login`.)
+> **First run note:** On first launch, Pocket TTS downloads its ~100M-parameter model weights from Hugging Face automatically. (For custom `.wav` voice cloning, accept Kyutai's terms on Hugging Face and paste a Read token into the sidebar **Tune → Pocket TTS** panel or set `HF_TOKEN`.)
 
 ---
 
