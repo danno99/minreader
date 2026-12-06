@@ -1,0 +1,139 @@
+name: AI Issue to PR
+
+on:
+  issues:
+    types: [labeled]
+
+concurrency:
+  group: ai-issue-${{ github.event.issue.number }}
+  cancel-in-progress: false
+
+jobs:
+  implement-issue:
+    if: github.event.label.name == 'approved'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+
+    steps:
+      - name: Verify maintainer permission
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.actor }}
+          REPO: ${{ github.repository }}
+        run: |
+          PERM=$(gh api "repos/${REPO}/collaborators/${ACTOR}/permission" --jq '.permission' 2>/dev/null || echo "none")
+          if [[ "$PERM" != "admin" && "$PERM" != "write" ]]; then
+            echo "Actor ${ACTOR} has permission '${PERM}'; skipping AI run."
+            exit 1
+          fi
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Create issue branch & notify
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+        run: |
+          BRANCH="ai/issue-${ISSUE_NUMBER}"
+          git config user.name "minreader-bot"
+          git config user.email "minreader-bot@users.noreply.github.com"
+          git checkout -B "$BRANCH"
+          echo "BRANCH=$BRANCH" >> "$GITHUB_ENV"
+          gh issue comment "$ISSUE_NUMBER" --body "Approved — creating branch \`${BRANCH}\` and starting implementation with Gemini CLI. I'll open a PR for review once tests pass."
+
+      - name: Set up Python 3.12 & test environment
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends libsndfile1
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          export PATH="$HOME/.local/bin:$PATH"
+          uv venv --python 3.12
+          uv pip install -r pyproject.toml ruff --extra-index-url https://download.pytorch.org/whl/cpu --index-strategy unsafe-best-match
+
+      - name: Run Gemini CLI to implement issue
+        uses: google-github-actions/run-gemini-cli@v0
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_CLI_TRUST_WORKSPACE: "true"
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          ISSUE_TITLE: ${{ github.event.issue.title }}
+          ISSUE_BODY: ${{ github.event.issue.body }}
+        with:
+          gemini_api_key: ${{ secrets.GEMINI_API_KEY }}
+          settings: |
+            {
+              "general": {
+                "defaultApprovalMode": "auto_edit"
+              }
+            }
+          prompt: |
+            You are implementing GitHub issue #$ISSUE_NUMBER in the minReader repository.
+
+            Issue Title:
+            $ISSUE_TITLE
+
+            Issue Description:
+            $ISSUE_BODY
+
+            Instructions:
+            1. Inspect the relevant files in the repository before making changes.
+            2. Keep changes minimal, clean, and consistent with the existing codebase (NiceGUI + Kyutai Pocket TTS + OpenAI-compatible multimodal LLM).
+            3. Add or update unit tests in tests/test_core.py when appropriate, and keep README.md in sync if user-facing behavior or config changes.
+            4. Verify all checks pass before finishing:
+               - .venv/bin/ruff check .
+               - .venv/bin/python -m py_compile main.py parser.py tts.py models.py hardcover.py
+               - node --check static/reader.js
+               - .venv/bin/python -m unittest discover -s tests -v
+            5. Do NOT commit or push git changes yourself — the workflow handles committing and opening the PR.
+
+      - name: Verify tests & open Pull Request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          ISSUE_TITLE: ${{ github.event.issue.title }}
+        run: |
+          rm -rf .gemini
+          if [[ -z "$(git status --porcelain)" ]]; then
+            gh issue comment "$ISSUE_NUMBER" --body "Gemini CLI finished without producing any file changes. Please review the [workflow run](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID})."
+            exit 0
+          fi
+
+          # Final verification gate before pushing
+          .venv/bin/ruff check .
+          .venv/bin/python -m py_compile main.py parser.py tts.py models.py hardcover.py
+          node --check static/reader.js
+          .venv/bin/python -m unittest discover -s tests -v
+
+          git add -A
+          git commit -m "Fix #${ISSUE_NUMBER}: ${ISSUE_TITLE}"
+          git push -u origin "$BRANCH" --force-with-lease
+
+          EXISTING_PR=$(gh pr list --head "$BRANCH" --state open --json url --jq '.[0].url // ""')
+          if [[ -n "$EXISTING_PR" ]]; then
+            PR_URL="$EXISTING_PR"
+          else
+            PR_URL=$(gh pr create \
+              --base main \
+              --head "$BRANCH" \
+              --title "${ISSUE_TITLE}" \
+              --body "Automated implementation for #${ISSUE_NUMBER}.
+
+          Closes #${ISSUE_NUMBER}
+
+          ### Verification
+          - \`py_compile\` passed
+          - \`node --check static/reader.js\` passed
+          - \`unittest\` passed
+
+          Please review before merging.")
+          fi
+
+          gh issue comment "$ISSUE_NUMBER" --body "Opened PR for review: ${PR_URL}"
+          gh label create "ai-pr-ready" --color "0e8a16" --description "AI PR opened and ready for review" 2>/dev/null || true
+          gh issue edit "$ISSUE_NUMBER" --remove-label "approved" --add-label "ai-pr-ready"

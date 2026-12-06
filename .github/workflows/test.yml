@@ -1,29 +1,54 @@
-name: Tests
+name: CI
 
 on:
   push:
     branches: [main]
   pull_request:
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  test:
+  lint-and-test:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Set up Python 3.12
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
       - name: Install system dependencies
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libsndfile1
 
-      - name: Install Python dependencies
-        run: pip install . --extra-index-url https://download.pytorch.org/whl/cpu
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
 
-      - name: Syntax & unit tests
+      - name: Set up Python 3.12 & install dependencies
         run: |
-          python -m py_compile main.py parser.py tts.py models.py hardcover.py
+          uv venv --python 3.12
+          uv pip install -r pyproject.toml ruff --extra-index-url https://download.pytorch.org/whl/cpu --index-strategy unsafe-best-match
+
+      - name: Lint & syntax checks
+        run: |
+          .venv/bin/ruff check .
+          .venv/bin/python -m py_compile main.py parser.py tts.py models.py hardcover.py
           node --check static/reader.js
-          python -m unittest discover -s tests -v
+
+      - name: Run unit tests
+        run: .venv/bin/python -m unittest discover -s tests -v
+
+  docker-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build container image (verify Dockerfile)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
