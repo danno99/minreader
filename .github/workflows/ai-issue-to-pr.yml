@@ -56,16 +56,33 @@ jobs:
           uv venv --python 3.12
           uv pip install -r pyproject.toml ruff --extra-index-url https://download.pytorch.org/whl/cpu --index-strategy unsafe-best-match
 
+      - name: Verify Gemini API key & connectivity
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          if [[ -z "${GEMINI_API_KEY}" ]]; then
+            echo "::error::GEMINI_API_KEY secret is empty or not set in repo Settings → Secrets and variables → Actions."
+            exit 1
+          fi
+          CODE=$(curl -sS -o /dev/null -w "%{http_code}" "https://generativelanguage.googleapis.com/v1beta/models?key=${GEMINI_API_KEY}")
+          echo "Gemini API connectivity check HTTP status: ${CODE}"
+          if [[ "$CODE" != "200" ]]; then
+            echo "::error::Gemini API returned HTTP ${CODE}. Verify your GEMINI_API_KEY secret is valid and has no extra whitespace."
+            exit 1
+          fi
+
       - name: Run Gemini CLI to implement issue
         uses: google-github-actions/run-gemini-cli@v0
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GEMINI_CLI_TRUST_WORKSPACE: "true"
+          NODE_OPTIONS: "--dns-result-order=ipv4first"
           ISSUE_NUMBER: ${{ github.event.issue.number }}
           ISSUE_TITLE: ${{ github.event.issue.title }}
           ISSUE_BODY: ${{ github.event.issue.body }}
         with:
           gemini_api_key: ${{ secrets.GEMINI_API_KEY }}
+          gemini_debug: "true"
           settings: |
             {
               "general": {
