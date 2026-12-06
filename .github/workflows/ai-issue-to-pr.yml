@@ -82,11 +82,14 @@ jobs:
           ISSUE_BODY: ${{ github.event.issue.body }}
         with:
           gemini_api_key: ${{ secrets.GEMINI_API_KEY }}
-          gemini_debug: "true"
+          gemini_model: ${{ vars.GEMINI_MODEL || 'gemini-2.5-flash' }}
           settings: |
             {
               "general": {
                 "defaultApprovalMode": "auto_edit"
+              },
+              "telemetry": {
+                "enabled": false
               }
             }
           prompt: |
